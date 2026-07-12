@@ -1,7 +1,7 @@
 bin := "target/debug/sdb"
 
 @default:
-    cargo build && ({{bin}} -l; {{bin}} -den src; {{bin}} -den "apple p")
+    cargo build && ({{bin}} -l; {{bin}} -den "aplpe")
 
 @b:
     cargo build

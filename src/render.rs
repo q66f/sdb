@@ -84,30 +84,36 @@ impl<'a, W: Write + ?Sized> Renderer<'a, W> {
             .to_ascii_lowercase();
 
         match name.as_str() {
-            "b" | "strong"
-                if self.is_tty => {
+            "b" | "strong" => {
+                if self.is_tty {
                     self.buffer.push_str("\x1b[1m");
                 }
-            "/b" | "/strong"
-                if self.is_tty => {
+            }
+            "/b" | "/strong" => {
+                if self.is_tty {
                     self.buffer.push_str("\x1b[22m");
                 }
-            "i" | "em"
-                if self.is_tty => {
+            }
+            "i" | "em" => {
+                if self.is_tty {
                     self.buffer.push_str("\x1b[3m");
                 }
-            "/i" | "/em"
-                if self.is_tty => {
+            }
+            "/i" | "/em" => {
+                if self.is_tty {
                     self.buffer.push_str("\x1b[23m");
                 }
-            "u"
-                if self.is_tty => {
+            }
+            "u" => {
+                if self.is_tty {
                     self.buffer.push_str("\x1b[4m");
                 }
-            "/u"
-                if self.is_tty => {
+            }
+            "/u" => {
+                if self.is_tty {
                     self.buffer.push_str("\x1b[24m");
                 }
+            }
             "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "tr" => {
                 self.ensure_newline(2);
             }

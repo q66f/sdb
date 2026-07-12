@@ -120,7 +120,6 @@ impl Dictzip {
                     .min_by_key(|(_, c)| if c.valid { c.last_used } else { 0 })
                     .map(|(i, _)| i)
                     .unwrap();
-
                 self.z_stream.reset(false);
                 let entry = &mut self.cache[lru];
                 entry.data.resize(self.chunk_length as usize, 0);

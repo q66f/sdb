@@ -1,5 +1,6 @@
 mod dictzip;
 mod render;
+mod spell;
 mod stardict;
 mod utils;
 
@@ -7,64 +8,42 @@ use anyhow::Result;
 use regex::bytes::RegexBuilder;
 use rustyline::{Config, Editor, history::DefaultHistory};
 use std::env;
-use std::io::Write;
-use std::io::{IsTerminal, stdin, stdout};
+use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::stardict::Dictionary;
-
-const LATIN1_FOLD: &[u8; 64] =
-    b"AAAAAAACEEEEIIIIDNOOOOO\0OUUUUY\0\0aaaaaaaceeeeiiiidnooooo\0ouuuuy\0y";
+use crate::stardict::{Dictionary, SearchResult};
+use crate::utils::normalize_word;
 
 #[derive(Default)]
 pub struct ConfigData {
-    accurate_accent: bool,
-    strict_case: bool,
-    unicode_lower: bool,
-    list_only: bool,
-    use_regex: bool,
-    disable_html: bool,
-    is_tty: bool,
-    is_stdin_tty: bool,
-    base_dir: Option<PathBuf>,
-    filter_dicts: Vec<String>,
-    patterns: Vec<String>,
-}
-
-fn normalize_word(word: &str, cfg: &ConfigData) -> String {
-    if cfg.accurate_accent && !cfg.unicode_lower {
-        return word.into();
-    }
-    let mut out = String::with_capacity(word.len());
-    for mut c in word.chars() {
-        if !cfg.accurate_accent && (0xc0..=0xff).contains(&(c as u32)) {
-            let f = LATIN1_FOLD[(c as u32 - 0xc0) as usize];
-            if f != 0 {
-                c = f as char;
-            }
-        }
-        if cfg.unicode_lower {
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    pub accurate_accent: bool,
+    pub strict_case: bool,
+    pub unicode_lower: bool,
+    pub list_only: bool,
+    pub use_regex: bool,
+    pub disable_html: bool,
+    pub disable_spell: bool,
+    pub is_tty: bool,
+    pub is_stdin_tty: bool,
+    pub base_dir: Option<PathBuf>,
+    pub filter_dicts: Vec<String>,
+    pub patterns: Vec<String>,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sdb [-c dir] [-d dict] [-alrsuD] [--] [pattern]\n\
-         \x20 -c dir  Use dictionaries in given dir.\n\
-         \x20 -d dict Use the given dictionary.\n\
-         \x20 -a      Accurate accent matching.\n\
-         \x20 -l      List available dictionaries.\n\
-         \x20 -r      Use regex matching.\n\
-         \x20 -s      Strict case matching.\n\
-         \x20 -u      Unicode case lowercasing.\n\
-         \x20 -D      Disable html rendering.\n\
-         \x20 --      Stop option parsing."
+        "usage: sdb [-c dir] [-d dict] [-alrsuHS] [--] [pattern]\n\
+         \x20   -c dir  Use dictionaries in given dir.\n\
+         \x20   -d dict Use the given dictionary.\n\
+         \x20   -a      Accurate accent matching.\n\
+         \x20   -l      List available dictionaries.\n\
+         \x20   -r      Use regex matching.\n\
+         \x20   -s      Strict case matching.\n\
+         \x20   -u      Unicode case lowercasing.\n\
+         \x20   -H      Disable HTML rendering.\n\
+         \x20   -S      Disable spell checking.\n\
+         \x20   --      Stop option parsing."
     );
     std::process::exit(1);
 }
@@ -75,13 +54,25 @@ fn parse_args() -> ConfigData {
         is_stdin_tty: stdin().is_terminal(),
         ..Default::default()
     };
-    let mut args = env::args().skip(1);
+
+    let mut args_vec: Vec<String> = vec![env::args().next().unwrap_or_else(|| "sdb".to_string())];
+
+    if let Ok(opts) = env::var("SDB_OPTS") {
+        args_vec.extend(opts.split_whitespace().map(String::from));
+    }
+    args_vec.extend(env::args().skip(1));
+
+    let mut args = args_vec.into_iter().skip(1);
+
     while let Some(arg) = args.next() {
         if arg == "--" {
             cfg.patterns.extend(args);
             break;
         }
         if let Some(opts) = arg.strip_prefix('-') {
+            if opts.is_empty() {
+                usage();
+            }
             let mut chars = opts.chars();
             while let Some(c) = chars.next() {
                 match c {
@@ -90,13 +81,18 @@ fn parse_args() -> ConfigData {
                     'r' => cfg.use_regex = true,
                     's' => cfg.strict_case = true,
                     'u' => cfg.unicode_lower = true,
-                    'D' => cfg.disable_html = true,
+                    'H' => cfg.disable_html = true,
+                    'S' => cfg.disable_spell = true,
                     'c' | 'd' => {
                         let val = if !chars.as_str().is_empty() {
                             chars.as_str().to_string()
+                        } else if let Some(next_arg) = args.next() {
+                            next_arg
                         } else {
-                            args.next().unwrap_or_else(|| usage())
+                            eprintln!("sdb: option requires an argument -- '{}'", c);
+                            usage();
                         };
+
                         if c == 'c' {
                             cfg.base_dir = Some(PathBuf::from(val));
                         } else {
@@ -104,7 +100,10 @@ fn parse_args() -> ConfigData {
                         }
                         break;
                     }
-                    _ => usage(),
+                    _ => {
+                        eprintln!("sdb: unknown option -- '{}'", c);
+                        usage();
+                    }
                 }
             }
         } else {
@@ -126,13 +125,47 @@ fn parse_selection(input: &str, max: usize) -> Vec<usize> {
                     sel.push(i);
                 }
             }
-        } else if let Ok(n) = part.parse::<usize>()
-            && n < max
-        {
-            sel.push(n);
+        } else if let Ok(n) = part.parse::<usize>() {
+            if n < max {
+                sel.push(n);
+            }
         }
     }
     sel
+}
+
+fn display_results<'a, I>(results: I, dicts: &[Dictionary], cfg: &ConfigData)
+where
+    I: Iterator<Item = &'a SearchResult>,
+{
+    let mut pager = if cfg.is_tty {
+        let pager_cmd = env::var("SDB_PAGER")
+            .or_else(|_| env::var("PAGER"))
+            .unwrap_or_else(|_| "less -R -F -X".to_string());
+        Command::new("sh")
+            .arg("-c")
+            .arg(&pager_cmd)
+            .stdin(Stdio::piped())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+
+    {
+        let mut out: Box<dyn Write> = match pager.as_mut() {
+            Some(child) => Box::new(child.stdin.take().unwrap()),
+            None => Box::new(stdout().lock()),
+        };
+        for res in results {
+            dicts[res.dict_idx].print(res, cfg, &mut *out);
+        }
+        let _ = out.flush();
+    }
+
+    if let Some(mut child) = pager {
+        let _ = child.wait();
+    }
 }
 
 fn main() -> Result<()> {
@@ -143,18 +176,25 @@ fn main() -> Result<()> {
             p.push(PathBuf::from(dir).join("dic"));
         } else if cfg!(unix) {
             if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-                p.push(PathBuf::from(xdg).join("stardict/dic"));
+                let base = PathBuf::from(xdg);
+                p.push(base.join("stardict/dic"));
+                p.push(base.join("sdb/dic"));
             } else if let Ok(h) = env::var("HOME") {
-                p.push(PathBuf::from(h).join(".local/share/stardict/dic"));
+                let base = PathBuf::from(h);
+                p.push(base.join(".local/share/stardict/dic"));
+                p.push(base.join(".local/share/sdb/dic"));
             }
             if let Ok(dirs) = env::var("XDG_DATA_DIRS") {
-                p.extend(
-                    dirs.split(':')
-                        .filter(|s| !s.is_empty())
-                        .map(|s| PathBuf::from(s).join("stardict/dic")),
-                );
+                for d in dirs.split(':').filter(|s| !s.is_empty()) {
+                    let base = PathBuf::from(d);
+                    p.push(base.join("stardict/dic"));
+                    p.push(base.join("sdb/dic"));
+                }
             } else {
-                p.extend([PathBuf::from("/usr/share/stardict/dic")]);
+                p.extend([
+                    PathBuf::from("/usr/share/stardict/dic"),
+                    PathBuf::from("/usr/share/sdb/dic"),
+                ]);
             }
         }
         p
@@ -167,10 +207,10 @@ fn main() -> Result<()> {
             if let Ok(e) = std::fs::read_dir(path) {
                 stack.extend(e.flatten().map(|e| e.path()));
             }
-        } else if path.extension().is_some_and(|e| e == "ifo")
-            && let Ok(Some(d)) = Dictionary::load(&path, &cfg)
-        {
-            dicts.push(d);
+        } else if path.extension().is_some_and(|e| e == "ifo") {
+            if let Ok(Some(d)) = Dictionary::load(&path, &cfg) {
+                dicts.push(d);
+            }
         }
     }
 
@@ -181,29 +221,37 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let hist_size = env::var("SDCV_HISTSIZE")
+    let hist_size = env::var("SDB_HISTSIZE")
         .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
 
-    let hist_file = env::var_os("SDCV_HISTFILE")
+    let hist_file = env::var_os("SDB_HISTFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let xdg_data = env::var_os("XDG_DATA_HOME")
+            let state_home = env::var_os("XDG_STATE_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/share")
+                    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/state")
                 });
-            xdg_data.join("sdcv_history")
+            state_home.join("sdb").join("history")
         });
 
     let mut rl = if cfg.is_stdin_tty && cfg.is_tty {
-        let rl_config = Config::builder()
-            .max_history_size(hist_size)
-            .unwrap_or_default()
-            .build();
+        let mut builder = Config::builder().auto_add_history(true);
+        if let Ok(b) = builder.clone().max_history_size(hist_size) {
+            builder = b;
+        }
+        let rl_config = builder.build();
+
         let mut editor = Editor::<(), DefaultHistory>::with_config(rl_config).ok();
         if let Some(e) = editor.as_mut() {
+            if let Some(parent) = hist_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if !hist_file.exists() {
+                let _ = std::fs::File::create(&hist_file);
+            }
             let _ = e.load_history(&hist_file);
         }
         editor
@@ -211,38 +259,8 @@ fn main() -> Result<()> {
         None
     };
 
+    let mut spell_checker: Option<spell::SpellChecker> = None;
     let mut pattern_iter = cfg.patterns.iter();
-
-    macro_rules! render {
-        ($iter:expr) => {{
-            let mut pager = if cfg.is_tty {
-                let pager_cmd = env::var("SDCV_PAGER")
-                    .or_else(|_| env::var("PAGER"))
-                    .unwrap_or_else(|_| "less -R -F -X".to_string());
-                Command::new("sh")
-                    .arg("-c")
-                    .arg(&pager_cmd)
-                    .stdin(Stdio::piped())
-                    .spawn()
-                    .ok()
-            } else {
-                None
-            };
-            {
-                let mut out: Box<dyn Write> = match pager.as_mut() {
-                    Some(child) => Box::new(child.stdin.take().unwrap()),
-                    None => Box::new(stdout().lock()),
-                };
-                for res in $iter {
-                    dicts[res.dict_idx].print(res, &cfg, &mut *out);
-                }
-                let _ = out.flush();
-            }
-            if let Some(mut child) = pager {
-                let _ = child.wait();
-            }
-        }};
-    }
 
     loop {
         let w = if let Some(p) = pattern_iter.next() {
@@ -251,12 +269,12 @@ fn main() -> Result<()> {
             if let Some(editor) = rl.as_mut() {
                 match editor.readline("> ") {
                     Ok(line) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
+                        let t = line.trim();
+                        if t.is_empty() {
                             continue;
                         }
-                        let _ = editor.add_history_entry(trimmed);
-                        trimmed.to_string()
+                        let _ = editor.append_history(&hist_file);
+                        t.to_string()
                     }
                     _ => break,
                 }
@@ -265,11 +283,11 @@ fn main() -> Result<()> {
                 if stdin().read_line(&mut input).unwrap_or(0) == 0 {
                     break;
                 }
-                let trimmed = input.trim();
-                if trimmed.is_empty() {
+                let t = input.trim();
+                if t.is_empty() {
                     continue;
                 }
-                trimmed.to_string()
+                t.to_string()
             }
         } else {
             break;
@@ -297,35 +315,53 @@ fn main() -> Result<()> {
         };
 
         let mut all_results = Vec::new();
-        let mut is_exact_pass = true;
-
-        if let Some(re_val) = re.as_ref() {
-            for (idx, d) in dicts.iter().enumerate() {
-                all_results.extend(d.lookup_exact(&p, Some(re_val), idx, &cfg));
-            }
-            is_exact_pass = false;
-        } else {
-            for (idx, d) in dicts.iter().enumerate() {
-                all_results.extend(d.lookup_exact(&p, None, idx, &cfg));
-            }
-
-            if all_results.is_empty() && p.len() > 1 {
-                is_exact_pass = false;
-                for (idx, d) in dicts.iter().enumerate() {
-                    all_results.extend(d.lookup_prefix(&p, idx, &cfg));
-                }
-            }
+        for (idx, d) in dicts.iter().enumerate() {
+            all_results.extend(d.lookup(&p, re.as_ref(), idx, &cfg));
         }
 
         if all_results.is_empty() {
             if cfg.is_tty {
                 println!("\x1b[1;31mNo matches found for '{w}'\x1b[0m");
             }
+
+            if !cfg.use_regex && !cfg.disable_spell {
+                if spell_checker.is_none() {
+                    spell_checker = spell::SpellChecker::new().ok();
+                }
+                if let Some(sp) = &spell_checker {
+                    let suggestions = sp.suggest(&w);
+                    let mut valid_sugs = Vec::new();
+                    for sug in suggestions.into_iter().take(15) {
+                        let sug_p = normalize_word(&sug, &cfg);
+                        let mut found_in_dicts = false;
+                        for (idx, d) in dicts.iter().enumerate() {
+                            let res = d.lookup(&sug_p, None, idx, &cfg);
+                            if !res.is_empty() {
+                                all_results.extend(res);
+                                found_in_dicts = true;
+                            }
+                        }
+                        if found_in_dicts {
+                            valid_sugs.push(sug);
+                        }
+                    }
+                    if !valid_sugs.is_empty() && cfg.is_tty {
+                        println!("\x1b[1;33mDid you mean: {}\x1b[0m", valid_sugs.join(", "));
+                    }
+                }
+            }
+        }
+
+        if all_results.is_empty() {
             continue;
         }
 
-        if (is_exact_pass && re.is_none()) || (!is_exact_pass && all_results.len() < 4) {
-            render!(all_results.iter());
+        let all_same = all_results
+            .iter()
+            .all(|r| r.matched_word.eq_ignore_ascii_case(&w));
+
+        if all_same || all_results.len() < 2 {
+            display_results(all_results.iter(), &dicts, &cfg);
         } else if cfg.is_stdin_tty && cfg.is_tty {
             for (i, res) in all_results.iter().enumerate() {
                 let display = if res.matched_word == res.real_word {
@@ -335,7 +371,6 @@ fn main() -> Result<()> {
                 };
                 println!("{:2}: [{}] {}", i, dicts[res.dict_idx].bookname, display);
             }
-
             let choice_input = if let Some(editor) = rl.as_mut() {
                 editor
                     .readline("Select (e.g. 1 3, 0-5, 'a'): ")
@@ -345,26 +380,18 @@ fn main() -> Result<()> {
                 let _ = stdin().read_line(&mut ci);
                 ci
             };
-
             let s = choice_input.trim();
             if s == "a" {
-                render!(all_results.iter());
+                display_results(all_results.iter(), &dicts, &cfg);
             } else {
                 let sel = parse_selection(s, all_results.len());
                 if !sel.is_empty() {
-                    render!(sel.into_iter().map(|i| &all_results[i]));
+                    display_results(sel.into_iter().map(|i| &all_results[i]), &dicts, &cfg);
                 }
             }
         } else {
-            render!(all_results.iter());
+            display_results(all_results.iter(), &dicts, &cfg);
         }
-    }
-
-    if let Some(editor) = rl.as_mut() {
-        if let Some(parent) = hist_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = editor.save_history(&hist_file);
     }
 
     Ok(())
