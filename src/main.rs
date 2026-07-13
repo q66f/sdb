@@ -100,6 +100,7 @@ fn parse_args() -> ConfigData {
                         }
                         break;
                     }
+                    'h' => usage(),
                     _ => {
                         eprintln!("sdb: unknown option -- '{}'", c);
                         usage();
