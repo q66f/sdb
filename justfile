@@ -6,6 +6,9 @@ bin := "target/debug/sdb"
 @b:
     cargo build
 
+@r *a:
+    cargo run {{a}}
+
 @t *a:
     cargo run -- {{a}}
 

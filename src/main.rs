@@ -300,14 +300,8 @@ fn main() -> Result<()> {
             break;
         };
 
-        let p = if cfg.use_regex {
-            w.clone()
-        } else {
-            normalize_word(&w, cfg.accurate_accent, cfg.unicode_lower)
-        };
-
         let re = if cfg.use_regex {
-            match RegexBuilder::new(&p)
+            match RegexBuilder::new(&w)
                 .case_insensitive(!cfg.strict_case)
                 .build()
             {
@@ -321,9 +315,25 @@ fn main() -> Result<()> {
             None
         };
 
+        let mut search_targets = Vec::new();
+        if cfg.use_regex {
+            search_targets.push(w.clone());
+        } else {
+            let exact = normalize_word(&w, true, cfg.unicode_lower);
+            search_targets.push(exact.clone());
+            if !cfg.accurate_accent {
+                let folded = normalize_word(&w, false, cfg.unicode_lower);
+                if folded != exact {
+                    search_targets.push(folded);
+                }
+            }
+        }
+
         let mut all_results = Vec::new();
-        for (idx, d) in dicts.iter().enumerate() {
-            all_results.extend(d.lookup(&p, re.as_ref(), idx, &cfg));
+        for target in &search_targets {
+            for (idx, d) in dicts.iter().enumerate() {
+                all_results.extend(d.lookup(target, re.as_ref(), idx, &cfg));
+            }
         }
 
         if all_results.is_empty() {
@@ -338,20 +348,32 @@ fn main() -> Result<()> {
                 if let Some(sp) = &spell_checker {
                     let suggestions = sp.suggest(&w);
                     let mut valid_sugs = Vec::new();
+
                     for sug in suggestions.into_iter().take(15) {
-                        let sug_p = normalize_word(&sug, cfg.accurate_accent, cfg.unicode_lower);
+                        let sug_exact = normalize_word(&sug, true, cfg.unicode_lower);
+                        let mut sug_targets = vec![sug_exact.clone()];
+                        if !cfg.accurate_accent {
+                            let sug_folded = normalize_word(&sug, false, cfg.unicode_lower);
+                            if sug_folded != sug_exact {
+                                sug_targets.push(sug_folded);
+                            }
+                        }
+
                         let mut found_in_dicts = false;
-                        for (idx, d) in dicts.iter().enumerate() {
-                            let res = d.lookup(&sug_p, None, idx, &cfg);
-                            if !res.is_empty() {
-                                all_results.extend(res);
-                                found_in_dicts = true;
+                        for target in &sug_targets {
+                            for (idx, d) in dicts.iter().enumerate() {
+                                let res = d.lookup(target, None, idx, &cfg);
+                                if !res.is_empty() {
+                                    all_results.extend(res);
+                                    found_in_dicts = true;
+                                }
                             }
                         }
                         if found_in_dicts {
                             valid_sugs.push(sug);
                         }
                     }
+
                     if !valid_sugs.is_empty() && cfg.is_tty {
                         valid_sugs.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
                         valid_sugs.dedup();
