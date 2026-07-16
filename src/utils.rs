@@ -1,4 +1,3 @@
-use crate::ConfigData;
 use memmap2::Mmap;
 use std::{cmp::Ordering, fs::File, path::Path};
 
@@ -23,23 +22,27 @@ pub fn compare(a: &[u8], b: &[u8], strict: bool) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-pub fn normalize_word(word: &str, cfg: &ConfigData) -> String {
-    if cfg.accurate_accent && !cfg.unicode_lower {
-        return word.into();
-    }
-    let mut out = String::with_capacity(word.len());
-    for mut c in word.chars() {
-        if !cfg.accurate_accent && (0xc0..=0xff).contains(&(c as u32)) {
-            let f = LATIN1_FOLD[(c as u32 - 0xc0) as usize];
-            if f != 0 {
-                c = f as char;
+pub fn fold_latin1(word: &str) -> String {
+    word.chars()
+        .map(|c| {
+            if (0xc0..=0xff).contains(&(c as u32)) {
+                let f = LATIN1_FOLD[(c as u32 - 0xc0) as usize];
+                if f != 0 {
+                    return f as char;
+                }
             }
-        }
-        if cfg.unicode_lower {
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
-        }
+            c
+        })
+        .collect()
+}
+
+pub fn normalize_word(word: &str, accurate_accent: bool, unicode_lower: bool) -> String {
+    let mut w = word.to_string();
+    if !accurate_accent {
+        w = fold_latin1(&w);
     }
-    out
+    if unicode_lower {
+        w = w.to_lowercase();
+    }
+    w
 }

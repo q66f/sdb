@@ -301,7 +301,7 @@ fn main() -> Result<()> {
         let p = if cfg.use_regex {
             w.clone()
         } else {
-            normalize_word(&w, &cfg)
+            normalize_word(&w, cfg.accurate_accent, cfg.unicode_lower)
         };
 
         let re = if cfg.use_regex {
@@ -337,7 +337,7 @@ fn main() -> Result<()> {
                     let suggestions = sp.suggest(&w);
                     let mut valid_sugs = Vec::new();
                     for sug in suggestions.into_iter().take(15) {
-                        let sug_p = normalize_word(&sug, &cfg);
+                        let sug_p = normalize_word(&sug, cfg.accurate_accent, cfg.unicode_lower);
                         let mut found_in_dicts = false;
                         for (idx, d) in dicts.iter().enumerate() {
                             let res = d.lookup(&sug_p, None, idx, &cfg);
