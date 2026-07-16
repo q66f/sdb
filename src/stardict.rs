@@ -29,7 +29,7 @@ pub struct SearchResult {
     pub dict_idx: usize,
     pub matched_word: String,
     pub real_word: String,
-    offset: u64,
+    pub offset: u64,
     size: u32,
 }
 

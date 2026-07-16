@@ -215,6 +215,8 @@ fn main() -> Result<()> {
         }
     }
 
+    dicts.sort_unstable_by(|a, b| a.bookname.to_lowercase().cmp(&b.bookname.to_lowercase()));
+
     if cfg.list_only {
         for d in &dicts {
             println!("{}\t(words: {})", d.bookname, d.idx.word_count);
@@ -351,6 +353,8 @@ fn main() -> Result<()> {
                         }
                     }
                     if !valid_sugs.is_empty() && cfg.is_tty {
+                        valid_sugs.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                        valid_sugs.dedup();
                         println!("\x1b[1;33mDid you mean: {}\x1b[0m", valid_sugs.join(", "));
                     }
                 }
@@ -361,9 +365,30 @@ fn main() -> Result<()> {
             continue;
         }
 
+        let w_eq = normalize_word(&w, false, true);
+
+        all_results.sort_unstable_by(|a, b| {
+            let a_eq = normalize_word(&a.matched_word, false, true) == w_eq;
+            let b_eq = normalize_word(&b.matched_word, false, true) == w_eq;
+
+            b_eq.cmp(&a_eq)
+                .then_with(|| a.real_word.to_lowercase().cmp(&b.real_word.to_lowercase()))
+                .then_with(|| a.dict_idx.cmp(&b.dict_idx))
+                .then_with(|| a.offset.cmp(&b.offset))
+                .then_with(|| (b.matched_word == w).cmp(&(a.matched_word == w)))
+                .then_with(|| (b.matched_word == b.real_word).cmp(&(a.matched_word == a.real_word)))
+                .then_with(|| {
+                    a.matched_word
+                        .to_lowercase()
+                        .cmp(&b.matched_word.to_lowercase())
+                })
+        });
+
+        all_results.dedup_by(|a, b| a.dict_idx == b.dict_idx && a.offset == b.offset);
+
         let all_same = all_results
             .iter()
-            .all(|r| r.matched_word.eq_ignore_ascii_case(&w));
+            .all(|r| normalize_word(&r.matched_word, false, true) == w_eq);
 
         if all_same || all_results.len() < 2 {
             display_results(all_results.iter(), &dicts, &cfg);
