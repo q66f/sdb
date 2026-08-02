@@ -422,14 +422,14 @@ impl Dictionary {
         if res.matched_word == res.real_word || res.real_word.is_empty() {
             let _ = writeln!(
                 out,
-                "{cyan}--- {}[{}] ---{reset}",
-                self.bookname, res.matched_word
+                "{cyan}--- {} [{}] ---{reset}",
+                res.matched_word, self.bookname
             );
         } else {
             let _ = writeln!(
                 out,
-                "{cyan}--- {}[{} -> {}] ---{reset}",
-                self.bookname, res.matched_word, res.real_word
+                "{cyan}--- {} -> {} [{}] ---{reset}",
+                res.matched_word, res.real_word, self.bookname
             );
         }
 

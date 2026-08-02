@@ -421,7 +421,7 @@ fn main() -> Result<()> {
                 } else {
                     format!("{} -> {}", res.matched_word, res.real_word)
                 };
-                println!("{:2}: [{}] {}", i, dicts[res.dict_idx].bookname, display);
+                println!("{:2}: {display} [{}]", i, dicts[res.dict_idx].bookname);
             }
             let choice_input = if let Some(editor) = rl.as_mut() {
                 editor
