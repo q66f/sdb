@@ -265,8 +265,12 @@ fn main() -> Result<()> {
     let mut spell_checker: Option<spell::SpellChecker> = None;
     let mut pattern_iter = cfg.patterns.iter();
 
+    let mut next_query: Option<String> = None;
+
     loop {
-        let w = if let Some(p) = pattern_iter.next() {
+        let w = if let Some(query) = next_query.take() {
+            query
+        } else if let Some(p) = pattern_iter.next() {
             let p = p.trim();
             if let Some(editor) = rl.as_mut() {
                 let _ = editor.add_history_entry(p);
@@ -426,20 +430,29 @@ fn main() -> Result<()> {
             }
             let choice_input = if let Some(editor) = rl.as_mut() {
                 editor
-                    .readline("Select (e.g. 1 3, 0-5, 'a'): ")
+                    .readline("Select (1 3, 0-5, *) or type new word: ")
                     .unwrap_or_default()
             } else {
                 let mut ci = String::new();
                 let _ = stdin().read_line(&mut ci);
                 ci
             };
+
             let s = choice_input.trim();
-            if s == "a" {
+            if s == "*" {
                 display_results(all_results.iter(), &dicts, &cfg);
+            } else if s.is_empty() {
+                continue;
             } else {
                 let sel = parse_selection(s, all_results.len());
                 if !sel.is_empty() {
                     display_results(sel.into_iter().map(|i| &all_results[i]), &dicts, &cfg);
+                } else {
+                    if let Some(editor) = rl.as_mut() {
+                        let _ = editor.add_history_entry(s);
+                        let _ = editor.append_history(&hist_file);
+                    }
+                    next_query = Some(s.to_string());
                 }
             }
         } else {
