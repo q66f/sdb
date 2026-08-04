@@ -267,6 +267,7 @@ fn main() -> Result<()> {
 
     loop {
         let w = if let Some(p) = pattern_iter.next() {
+            let p = p.trim();
             if let Some(editor) = rl.as_mut() {
                 let _ = editor.add_history_entry(p);
                 let _ = editor.append_history(&hist_file);
