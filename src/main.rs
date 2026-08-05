@@ -9,8 +9,8 @@ use regex::bytes::RegexBuilder;
 use rustyline::{Config, Editor, history::DefaultHistory};
 use std::env;
 use std::io::{IsTerminal, Write, stdin, stdout};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 
 use crate::stardict::{Dictionary, SearchResult};
 use crate::utils::normalize_word;
@@ -31,9 +31,8 @@ pub struct ConfigData {
     pub patterns: Vec<String>,
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sdb [-c dir] [-d dict] [-alrsuHS] [--] [pattern]\n\
+fn usage(code: u8) -> ! {
+    let msg = "usage: sdb [-c dir] [-d dict] [-alrsuHS] [--] [pattern]\n\
          \x20   -c dir  Use dictionaries in given dir.\n\
          \x20   -d dict Use the given dictionary.\n\
          \x20   -a      Accurate accent matching.\n\
@@ -43,9 +42,15 @@ fn usage() -> ! {
          \x20   -u      Unicode case lowercasing.\n\
          \x20   -H      Disable HTML rendering.\n\
          \x20   -S      Disable spell checking.\n\
-         \x20   --      Stop option parsing."
-    );
-    std::process::exit(1);
+         \x20   -h      Show this help message.\n\
+         \x20   --      Stop option parsing.";
+
+    if code == 0 {
+        println!("{msg}");
+    } else {
+        eprintln!("{msg}");
+    }
+    std::process::exit(code as i32);
 }
 
 fn parse_args() -> ConfigData {
@@ -65,13 +70,16 @@ fn parse_args() -> ConfigData {
     let mut args = args_vec.into_iter().skip(1);
 
     while let Some(arg) = args.next() {
+        if arg == "--help" {
+            usage(0);
+        }
         if arg == "--" {
             cfg.patterns.extend(args);
             break;
         }
         if let Some(opts) = arg.strip_prefix('-') {
             if opts.is_empty() {
-                usage();
+                usage(2);
             }
             let mut chars = opts.chars();
             while let Some(c) = chars.next() {
@@ -90,7 +98,7 @@ fn parse_args() -> ConfigData {
                             next_arg
                         } else {
                             eprintln!("sdb: option requires an argument -- '{}'", c);
-                            usage();
+                            usage(2);
                         };
 
                         if c == 'c' {
@@ -100,10 +108,10 @@ fn parse_args() -> ConfigData {
                         }
                         break;
                     }
-                    'h' => usage(),
+                    'h' => usage(0),
                     _ => {
                         eprintln!("sdb: unknown option -- '{}'", c);
-                        usage();
+                        usage(2);
                     }
                 }
             }
@@ -169,7 +177,19 @@ where
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(1) => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("sdb error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<u8> {
     let cfg = parse_args();
     let paths = cfg.base_dir.clone().map(|b| vec![b]).unwrap_or_else(|| {
         let mut p = Vec::new();
@@ -221,8 +241,11 @@ fn main() -> Result<()> {
         for d in &dicts {
             println!("{}\t(words: {})", d.bookname, d.idx.word_count);
         }
-        return Ok(());
+        return Ok(0);
     }
+
+    let mut has_match = false;
+    let mut has_error = false;
 
     let hist_size = env::var("SDB_HISTSIZE")
         .ok()
@@ -313,6 +336,7 @@ fn main() -> Result<()> {
                 Ok(r) => Some(r),
                 Err(e) => {
                     eprintln!("Invalid regex: {e}");
+                    has_error = true;
                     continue;
                 }
             }
@@ -392,6 +416,8 @@ fn main() -> Result<()> {
             continue;
         }
 
+        has_match = true;
+
         let w_eq = normalize_word(&w, false, true);
 
         all_results.sort_unstable_by(|a, b| {
@@ -428,6 +454,7 @@ fn main() -> Result<()> {
                 };
                 println!("{:2}: {display} [{}]", i, dicts[res.dict_idx].bookname);
             }
+
             let choice_input = if let Some(editor) = rl.as_mut() {
                 editor
                     .readline("Select (1 3, 0-5, *) or type new word: ")
@@ -460,5 +487,16 @@ fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    if let Some(editor) = rl.as_mut() {
+        let _ = std::fs::create_dir_all(hist_file.parent().unwrap_or(Path::new(".")));
+        let _ = editor.save_history(&hist_file);
+    }
+
+    if has_error {
+        Ok(2)
+    } else if has_match {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }
