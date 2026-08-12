@@ -1,15 +1,41 @@
-sdb - stardict browser
+Sdb - StarDict Browser
 
-use a good dict like
-https://github.com/reader-dict/monolingual
+It's quite good to use now, thanks to spell check acting as a failsafe.
 
-Having spell check as failsafe, now it's quite good to use.
+Supports most of the same features as sdcv:
 
-supported (basically the same as sdcv):
+- .syn: Synonym index file support
+- .oft: Cache for .idx and .syn offsets
+- DictZip: Compressed dictionary files
+- SameTypeSequence: Detailed field formatting sequences
+- Case-insensitive search
+- Regular expressions
 
-- .syn
-- .oft: .idx, .syn offset cache
-- case-insensitive search, latin1 accent folding, unicode case folding
-- regex, html, dictzip, sametypesequence...
+Sdb also supports:
 
-Public domain.
+- Spell check: Uses the same Hunspell dictionary as Firefox.
+- Latin-1 accent-insensitive search and Unicode case folding search.
+- HTML rendering to ANSI escape sequences.
+
+## Relatives
+
+This good dictionary is the main reason I am developing Sdb.
+[reader-dict](https://github.com/reader-dict/monolingual)
+
+## License
+
+Sdb is dedicated to the public domain. See the UNLICENSE file for details.
+Sdb also depends on several permissively licensed libraries.
+For further details, please see `Cargo.toml`, or the `cargo-license` summary below:
+
+```text
+0BSD OR Apache-2.0 OR MIT (1): adler2
+Apache-2.0 OR MIT (19): anyhow, bitflags, cfg-if, crc32fast, flate2, hashbrown, home, libc, log, memmap2, regex, regex-automata, regex-syntax, smallvec, unicode-segmentation, unicode-width, utf8parse, windows-link, windows-sys
+Apache-2.0 OR MIT OR Zlib (1): miniz_oxide
+BSL-1.0 (2): clipboard-win, error-code
+MIT (7): cfg_aliases, endian-type, nibble_vec, nix, radix_trie, rustyline, simd-adler32
+MIT OR Unlicense (2): aho-corasick, memchr
+MPL-2.0 (1): spellbook
+Unlicense (1): sdb
+Zlib (1): foldhash
+```
