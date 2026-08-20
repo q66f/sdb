@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::ConfigData;
+use crate::config::ConfigData;
 use crate::dictzip::Dictzip;
 use crate::render::render_html_to;
 use crate::utils::{compare, try_mmap_file};

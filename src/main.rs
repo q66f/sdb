@@ -1,126 +1,15 @@
-mod dictzip;
-mod render;
-mod spell;
-mod stardict;
-mod utils;
-
 use anyhow::Result;
 use regex::bytes::RegexBuilder;
 use rustyline::{Config, Editor, history::DefaultHistory};
 use std::env;
-use std::io::{IsTerminal, Write, stdin, stdout};
+use std::io::{Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use crate::stardict::{Dictionary, SearchResult};
-use crate::utils::normalize_word;
-
-#[derive(Default)]
-pub struct ConfigData {
-    pub accurate_accent: bool,
-    pub strict_case: bool,
-    pub unicode_lower: bool,
-    pub list_only: bool,
-    pub use_regex: bool,
-    pub disable_html: bool,
-    pub disable_spell: bool,
-    pub is_tty: bool,
-    pub is_stdin_tty: bool,
-    pub base_dir: Option<PathBuf>,
-    pub filter_dicts: Vec<String>,
-    pub patterns: Vec<String>,
-}
-
-fn usage(code: u8) -> ! {
-    let msg = "usage: sdb [-c dir] [-d dict] [-alrsuHS] [--] [pattern]\n\
-         \x20   -c dir  Use dictionaries in given dir.\n\
-         \x20   -d dict Use the given dictionary.\n\
-         \x20   -a      Accurate accent matching.\n\
-         \x20   -l      List available dictionaries.\n\
-         \x20   -r      Use regex matching.\n\
-         \x20   -s      Strict case matching.\n\
-         \x20   -u      Unicode case lowercasing.\n\
-         \x20   -H      Disable HTML rendering.\n\
-         \x20   -S      Disable spell checking.\n\
-         \x20   -h      Show this help message.\n\
-         \x20   --      Stop option parsing.";
-
-    if code == 0 {
-        println!("{msg}");
-    } else {
-        eprintln!("{msg}");
-    }
-    std::process::exit(code as i32);
-}
-
-fn parse_args() -> ConfigData {
-    let mut cfg = ConfigData {
-        is_tty: stdout().is_terminal(),
-        is_stdin_tty: stdin().is_terminal(),
-        ..Default::default()
-    };
-
-    let mut args_vec: Vec<String> = vec![env::args().next().unwrap_or_else(|| "sdb".to_string())];
-
-    if let Ok(opts) = env::var("SDB_OPTS") {
-        args_vec.extend(opts.split_whitespace().map(String::from));
-    }
-    args_vec.extend(env::args().skip(1));
-
-    let mut args = args_vec.into_iter().skip(1);
-
-    while let Some(arg) = args.next() {
-        if arg == "--help" {
-            usage(0);
-        }
-        if arg == "--" {
-            cfg.patterns.extend(args);
-            break;
-        }
-        if let Some(opts) = arg.strip_prefix('-') {
-            if opts.is_empty() {
-                usage(2);
-            }
-            let mut chars = opts.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    'a' => cfg.accurate_accent = true,
-                    'l' => cfg.list_only = true,
-                    'r' => cfg.use_regex = true,
-                    's' => cfg.strict_case = true,
-                    'u' => cfg.unicode_lower = true,
-                    'H' => cfg.disable_html = true,
-                    'S' => cfg.disable_spell = true,
-                    'c' | 'd' => {
-                        let val = if !chars.as_str().is_empty() {
-                            chars.as_str().to_string()
-                        } else if let Some(next_arg) = args.next() {
-                            next_arg
-                        } else {
-                            eprintln!("sdb: option requires an argument -- '{}'", c);
-                            usage(2);
-                        };
-
-                        if c == 'c' {
-                            cfg.base_dir = Some(PathBuf::from(val));
-                        } else {
-                            cfg.filter_dicts.push(val);
-                        }
-                        break;
-                    }
-                    'h' => usage(0),
-                    _ => {
-                        eprintln!("sdb: unknown option -- '{}'", c);
-                        usage(2);
-                    }
-                }
-            }
-        } else {
-            cfg.patterns.push(arg);
-        }
-    }
-    cfg
-}
+use sdb::config::ConfigData;
+use sdb::spell;
+use sdb::stardict::{Dictionary, SearchResult};
+use sdb::utils::normalize_word;
 
 fn parse_selection(input: &str, max: usize) -> Vec<usize> {
     let mut sel = Vec::new();
@@ -190,7 +79,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<u8> {
-    let cfg = parse_args();
+    let cfg = ConfigData::parse_args();
     let paths = cfg.base_dir.clone().map(|b| vec![b]).unwrap_or_else(|| {
         let mut p = Vec::new();
         if let Ok(dir) = env::var("STARDICT_DATA_DIR") {
