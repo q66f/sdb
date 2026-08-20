@@ -136,23 +136,31 @@ impl Index {
 
     fn read_data_ptr(&self, ptr: usize) -> (u64, u32) {
         let map = self.mapping.as_deref().unwrap_or(&[]);
-        let get_u32 = |p| {
-            map.get(p..p + 4)
-                .and_then(|b| b.try_into().ok())
-                .map(u32::from_be_bytes)
-                .unwrap_or(0)
-        };
-        let get_u64 = |p| {
-            map.get(p..p + 8)
-                .and_then(|b| b.try_into().ok())
-                .map(u64::from_be_bytes)
-                .unwrap_or(0)
-        };
 
         if self.trailer_size == 12 {
-            (get_u64(ptr), get_u32(ptr + 8))
+            let offset = map
+                .get(ptr..ptr + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
+            let size = map
+                .get(ptr + 8..ptr + 12)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_be_bytes)
+                .unwrap_or(0);
+            (offset, size)
         } else {
-            (get_u32(ptr) as u64, get_u32(ptr + 4))
+            let offset = map
+                .get(ptr..ptr + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_be_bytes)
+                .unwrap_or(0) as u64;
+            let size = map
+                .get(ptr + 4..ptr + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_be_bytes)
+                .unwrap_or(0);
+            (offset, size)
         }
     }
 
@@ -184,7 +192,12 @@ impl Index {
 
         if let Ok(om) = oft_path.metadata() {
             if let Ok(im) = idx_path.metadata() {
-                if om.len() == expected_size && om.modified()? >= im.modified()? {
+                let is_fresh = om
+                    .modified()
+                    .ok()
+                    .zip(im.modified().ok())
+                    .is_some_and(|(ot, it)| ot >= it);
+                if om.len() == expected_size && is_fresh {
                     return Ok(());
                 }
             }
@@ -203,15 +216,20 @@ impl Index {
             .ok_or_else(|| anyhow!("Index not mapped"))?;
         let trailer = 1 + self.trailer_size as usize;
         let mut curr = 0;
+
         for i in 0..self.word_count {
             if i % ENTR_PER_PAGE == 0 {
                 f.write_all(&(curr as u32).to_ne_bytes())?;
+            }
+            if curr >= map.len() {
+                break;
             }
             let slice = &map[curr..];
             curr += memchr(b'\0', slice).unwrap_or(slice.len()) + trailer;
         }
         f.write_all(&(curr as u32).to_ne_bytes())?;
-        Ok(f.flush()?)
+        f.flush()?;
+        Ok(())
     }
 }
 
@@ -268,16 +286,16 @@ impl Dictionary {
             return Ok(None);
         }
 
+        let base = path.with_extension("");
         let mut d = Dictionary {
             bookname,
             idx: Index::default(),
             syn: Index::default(),
-            source: std::cell::RefCell::new(DictSource::Path(path.with_extension(""))),
+            source: std::cell::RefCell::new(DictSource::Path(base.clone())),
             sametypesequence: sametype,
         };
 
         if !cfg.list_only {
-            let base = path.with_extension("");
             d.idx
                 .load(&base.with_extension("idx"), wc, if is_64 { 12 } else { 8 })?;
             if swc > 0 {
@@ -290,7 +308,7 @@ impl Dictionary {
         Ok(Some(d))
     }
 
-    fn ensure_data(&self) -> Result<()> {
+    fn ensure_data(&self) {
         let mut src = self.source.borrow_mut();
         if let DictSource::Path(ref base) = *src {
             let data = if let Ok(dz) = Dictzip::new(&base.with_extension("dict.dz")) {
@@ -302,7 +320,6 @@ impl Dictionary {
             };
             *src = DictSource::Ready(data);
         }
-        Ok(())
     }
 
     pub fn lookup(
@@ -388,10 +405,7 @@ impl Dictionary {
     }
 
     pub fn print(&self, res: &SearchResult, cfg: &ConfigData, out: &mut dyn Write) {
-        if self.ensure_data().is_err() {
-            return;
-        }
-
+        self.ensure_data();
         let mut src = self.source.borrow_mut();
         let data = match &mut *src {
             DictSource::Ready(d) => d,
