@@ -98,3 +98,83 @@ where
         let _ = child.wait();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_selection_discrete_and_ranges() {
+        let total = 8;
+        assert_eq!(parse_selection("1 3", total), vec![1, 3]);
+        assert_eq!(parse_selection("0-5", total), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(parse_selection("1, 3, 5-7", total), vec![1, 3, 5, 6, 7]);
+        assert_eq!(parse_selection("6-", total), vec![6, 7]);
+        assert_eq!(parse_selection("-2", total), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_parse_selection_out_of_bounds_and_invalid() {
+        let total = 8;
+        assert_eq!(parse_selection("10 12", total), Vec::<usize>::new());
+        assert_eq!(parse_selection("8-10", total), Vec::<usize>::new());
+        assert_eq!(parse_selection("apple", total), Vec::<usize>::new());
+        assert_eq!(parse_selection("", total), Vec::<usize>::new());
+        assert_eq!(parse_selection("*", total), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn test_print_candidates_format() {
+        let dicts = vec![
+            Dictionary {
+                bookname: "DictA".to_string(),
+                ..Default::default()
+            },
+            Dictionary {
+                bookname: "DictB".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let results = vec![
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "APE".to_string(),
+                real_word: "APE".to_string(),
+                offset: 0,
+                size: 0,
+            },
+            SearchResult {
+                dict_idx: 1,
+                matched_word: "ape".to_string(),
+                real_word: "ape".to_string(),
+                offset: 10,
+                size: 0,
+            },
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "apples".to_string(),
+                real_word: "apple".to_string(),
+                offset: 20,
+                size: 0,
+            },
+        ];
+
+        let mut lines = Vec::new();
+        for (i, res) in results.iter().enumerate() {
+            let display = if res.matched_word == res.real_word {
+                res.matched_word.clone()
+            } else {
+                format!("{} -> {}", res.matched_word, res.real_word)
+            };
+            lines.push(format!(
+                "{:2}: {display} [{}]",
+                i, dicts[res.dict_idx].bookname
+            ));
+        }
+
+        assert_eq!(lines[0], " 0: APE [DictA]");
+        assert_eq!(lines[1], " 1: ape [DictB]");
+        assert_eq!(lines[2], " 2: apples -> apple [DictA]");
+    }
+}

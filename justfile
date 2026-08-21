@@ -1,8 +1,7 @@
 bin := "target/debug/sdb"
 
 @default:
-    cargo test --lib
-    cargo run "aplpe"
+    cargo test
 
 @b:
     cargo build

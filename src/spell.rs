@@ -140,3 +140,49 @@ impl SpellChecker {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dict(words: &[&str]) -> spellbook::Dictionary {
+        let aff = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwz'\n";
+        let mut dic = format!("{}\n", words.len());
+        for w in words {
+            dic.push_str(w);
+            dic.push('\n');
+        }
+        spellbook::Dictionary::new(aff, &dic).unwrap()
+    }
+
+    #[test]
+    fn test_suggest_exact_order_and_cross_dict_dedup() {
+        let d1 = make_dict(&["apple", "apply"]);
+        let d2 = make_dict(&["apply", "ample"]);
+
+        let checker = SpellChecker {
+            dicts: vec![d1, d2],
+        };
+
+        let res = checker.suggest("appl");
+        assert_eq!(res, vec!["apple", "apply", "ample"]);
+    }
+
+    #[test]
+    fn test_suggest_typo_correction() {
+        let checker = SpellChecker {
+            dicts: vec![make_dict(&["apple", "banana"])],
+        };
+        let suggestions = checker.suggest("aplpe");
+        assert_eq!(suggestions.first().map(String::as_str), Some("apple"));
+    }
+
+    #[test]
+    fn test_find_dict_paths_fallback_logic() {
+        let dirs = vec![PathBuf::from("/dummy/path")];
+        assert_eq!(
+            SpellChecker::find_dict_paths("non_existent_LANG", &dirs),
+            None
+        );
+    }
+}

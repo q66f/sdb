@@ -30,7 +30,7 @@ pub struct SearchResult {
     pub matched_word: String,
     pub real_word: String,
     pub offset: u64,
-    size: u32,
+    pub size: u32,
 }
 
 #[derive(Default)]
@@ -242,7 +242,7 @@ pub enum DictData {
 }
 
 #[derive(Default)]
-enum DictSource {
+pub enum DictSource {
     #[default]
     None,
     Path(PathBuf),
@@ -253,9 +253,9 @@ enum DictSource {
 pub struct Dictionary {
     pub bookname: String,
     pub idx: Index,
-    syn: Index,
-    source: std::cell::RefCell<DictSource>,
-    sametypesequence: String,
+    pub syn: Index,
+    pub source: std::cell::RefCell<DictSource>,
+    pub sametypesequence: String,
 }
 
 impl Dictionary {
@@ -522,5 +522,155 @@ impl<'a> Iterator for Segments<'a> {
 
         self.data = next_data;
         Some((typ, seg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_mock_dict(content: &[u8], sametype: &str) -> Dictionary {
+        let mut mmap_mut = memmap2::MmapMut::map_anon(content.len().max(1)).unwrap();
+        if !content.is_empty() {
+            mmap_mut[..content.len()].copy_from_slice(content);
+        }
+        let mmap = mmap_mut.make_read_only().unwrap();
+
+        Dictionary {
+            bookname: "MockDict".to_string(),
+            source: std::cell::RefCell::new(DictSource::Ready(DictData::Raw(mmap))),
+            sametypesequence: sametype.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_dictionary_print_non_tty_plain_text() {
+        let content = b"mfirst definition\0";
+        let dict = create_mock_dict(content, "");
+        let cfg = ConfigData {
+            is_tty: false,
+            ..Default::default()
+        };
+
+        let res = SearchResult {
+            dict_idx: 0,
+            matched_word: "apple".to_string(),
+            real_word: "apple".to_string(),
+            offset: 0,
+            size: content.len() as u32,
+        };
+
+        let mut out = Vec::new();
+        dict.print(&res, &cfg, &mut out);
+
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(output, "--- apple [MockDict] ---\nfirst definition\n\n");
+    }
+
+    #[test]
+    fn test_dictionary_print_tty_ansi() {
+        let content = b"mfirst definition\0";
+        let dict = create_mock_dict(content, "");
+        let cfg = ConfigData {
+            is_tty: true,
+            ..Default::default()
+        };
+
+        let res = SearchResult {
+            dict_idx: 0,
+            matched_word: "apple".to_string(),
+            real_word: "apple".to_string(),
+            offset: 0,
+            size: content.len() as u32,
+        };
+
+        let mut out = Vec::new();
+        dict.print(&res, &cfg, &mut out);
+
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(
+            output,
+            "\x1b[1;36m--- apple [MockDict] ---\x1b[0m\nfirst definition\n\n"
+        );
+    }
+
+    #[test]
+    fn test_dictionary_print_tty_html_ansi() {
+        let content = b"h<b>bold</b>\0";
+        let dict = create_mock_dict(content, "");
+        let cfg = ConfigData {
+            is_tty: true,
+            disable_html: false,
+            ..Default::default()
+        };
+
+        let res = SearchResult {
+            dict_idx: 0,
+            matched_word: "test".to_string(),
+            real_word: "test".to_string(),
+            offset: 0,
+            size: content.len() as u32,
+        };
+
+        let mut out = Vec::new();
+        dict.print(&res, &cfg, &mut out);
+
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(
+            output,
+            "\x1b[1;36m--- test [MockDict] ---\x1b[0m\n\x1b[1mbold\x1b[22m\n\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn test_dictionary_print_synonym_mapping() {
+        let content = b"mdefinition\0";
+        let dict = create_mock_dict(content, "");
+        let cfg = ConfigData {
+            is_tty: false,
+            ..Default::default()
+        };
+
+        let res = SearchResult {
+            dict_idx: 0,
+            matched_word: "apples".to_string(),
+            real_word: "apple".to_string(),
+            offset: 0,
+            size: content.len() as u32,
+        };
+
+        let mut out = Vec::new();
+        dict.print(&res, &cfg, &mut out);
+
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(output, "--- apples -> apple [MockDict] ---\ndefinition\n\n");
+    }
+
+    #[test]
+    fn test_dictionary_print_sametypesequence() {
+        let content = b"raw text without type prefix\0";
+        let dict = create_mock_dict(content, "m");
+        let cfg = ConfigData {
+            is_tty: false,
+            ..Default::default()
+        };
+
+        let res = SearchResult {
+            dict_idx: 0,
+            matched_word: "apple".to_string(),
+            real_word: "apple".to_string(),
+            offset: 0,
+            size: content.len() as u32,
+        };
+
+        let mut out = Vec::new();
+        dict.print(&res, &cfg, &mut out);
+
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(
+            output,
+            "--- apple [MockDict] ---\nraw text without type prefix\n\n"
+        );
     }
 }

@@ -148,3 +148,93 @@ fn build_search_targets(word: &str, cfg: &ConfigData) -> Vec<String> {
     targets.push(exact);
     targets
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rank_and_dedup_all_same_case_variants() {
+        let mut results = vec![
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "src".to_string(),
+                real_word: "src".to_string(),
+                offset: 100,
+                size: 10,
+            },
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "SRC".to_string(),
+                real_word: "SRC".to_string(),
+                offset: 0,
+                size: 10,
+            },
+        ];
+
+        let all_same = rank_and_dedup(&mut results, "SRC");
+
+        assert!(all_same);
+        assert_eq!(results[0].matched_word, "SRC");
+        assert_eq!(results[1].matched_word, "src");
+    }
+
+    #[test]
+    fn test_rank_and_dedup_mixed_candidates_triggers_menu() {
+        let mut results = vec![
+            SearchResult {
+                dict_idx: 1,
+                matched_word: "apple".to_string(),
+                real_word: "apple".to_string(),
+                offset: 200,
+                size: 10,
+            },
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "APE".to_string(),
+                real_word: "APE".to_string(),
+                offset: 0,
+                size: 10,
+            },
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "appel".to_string(),
+                real_word: "appel".to_string(),
+                offset: 100,
+                size: 10,
+            },
+        ];
+
+        let all_same = rank_and_dedup(&mut results, "aplpe");
+
+        assert!(!all_same);
+        assert_eq!(results[0].matched_word, "APE");
+        assert_eq!(results[1].matched_word, "appel");
+        assert_eq!(results[2].matched_word, "apple");
+    }
+
+    #[test]
+    fn test_rank_and_dedup_duplicate_removal() {
+        let mut results = vec![
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "apple".to_string(),
+                real_word: "apple".to_string(),
+                offset: 50,
+                size: 10,
+            },
+            SearchResult {
+                dict_idx: 0,
+                matched_word: "apple".to_string(),
+                real_word: "apple".to_string(),
+                offset: 50,
+                size: 10,
+            },
+        ];
+
+        let all_same = rank_and_dedup(&mut results, "apple");
+
+        assert!(all_same);
+        assert_eq!(results.len(), 1);
+    }
+}
