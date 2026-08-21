@@ -453,15 +453,13 @@ impl<'a> Iterator for HtmlTokenizer<'a> {
                 continue;
             }
 
-            if rem.starts_with('&') {
-                if let Some(token) = self.consume_entity(rem) {
-                    return Some(token);
-                }
+            if rem.starts_with('&')
+                && let Some(token) = self.consume_entity(rem)
+            {
+                return Some(token);
             }
 
-            let next_special = rem
-                .find(|c: char| c == '<' || c == '&')
-                .unwrap_or(rem.len());
+            let next_special = rem.find(['<', '&']).unwrap_or(rem.len());
             if next_special > 0 {
                 let text = &rem[..next_special];
                 self.pos += next_special;

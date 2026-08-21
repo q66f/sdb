@@ -37,11 +37,10 @@ pub fn discover_dictionaries(cfg: &ConfigData) -> Vec<Dictionary> {
             if let Ok(e) = fs::read_dir(path) {
                 stack.extend(e.flatten().map(|e| e.path()));
             }
-        } else if path.extension().is_some_and(|e| e == "ifo") {
-            if let Ok(Some(d)) = Dictionary::load(&path, cfg) {
+        } else if path.extension().is_some_and(|e| e == "ifo")
+            && let Ok(Some(d)) = Dictionary::load(&path, cfg) {
                 dicts.push(d);
             }
-        }
     }
 
     dicts.sort_by_cached_key(|d| d.bookname.to_lowercase());

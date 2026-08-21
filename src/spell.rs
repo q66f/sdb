@@ -15,14 +15,12 @@ impl SpellChecker {
         let mut dicts = Vec::new();
 
         for lang in &langs {
-            if let Some((aff_path, dic_path)) = Self::find_dict_paths(lang, &search_dirs) {
-                if let (Ok(aff), Ok(dic)) =
+            if let Some((aff_path, dic_path)) = Self::find_dict_paths(lang, &search_dirs)
+                && let (Ok(aff), Ok(dic)) =
                     (fs::read_to_string(&aff_path), fs::read_to_string(&dic_path))
-                {
-                    if let Ok(dict) = spellbook::Dictionary::new(&aff, &dic) {
-                        dicts.push(dict);
-                    }
-                }
+                && let Ok(dict) = spellbook::Dictionary::new(&aff, &dic)
+            {
+                dicts.push(dict);
             }
         }
 
@@ -67,13 +65,14 @@ impl SpellChecker {
         let mut langs = Vec::new();
 
         for env_var in &["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = env::var(env_var) {
-                if let Some(base) = val.split('.').next() {
-                    if !base.is_empty() && base != "C" && base != "POSIX" {
-                        langs.push(base.to_string());
-                        break;
-                    }
-                }
+            if let Ok(val) = env::var(env_var)
+                && let Some(base) = val.split('.').next()
+                && !base.is_empty()
+                && base != "C"
+                && base != "POSIX"
+            {
+                langs.push(base.to_string());
+                break;
             }
         }
 

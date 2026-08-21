@@ -68,7 +68,7 @@ pub fn search_word(
                 }
 
                 if !valid_sugs.is_empty() && cfg.is_tty {
-                    valid_sugs.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                    valid_sugs.sort_unstable_by_key(|a| a.to_lowercase());
                     valid_sugs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                     println!("\x1b[1;33mDid you mean: {}\x1b[0m", valid_sugs.join(", "));
                 }

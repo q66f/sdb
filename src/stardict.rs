@@ -63,21 +63,21 @@ impl Index {
 
         if let Ok(o) = try_mmap_file(&oft) {
             let n = (2 + (count - 1) / ENTR_PER_PAGE) as usize;
-            if o.len() == OFT_HEADER_SIZE + (n * 4) && o.starts_with(OFT_HEADER_STR) {
-                if let Some(magic_bytes) = o.get(30..34) {
-                    if u32::from_ne_bytes(magic_bytes.try_into()?) == OFT_MAGIC {
-                        self.page_offsets = (0..n - 1)
-                            .map(|i| {
-                                let p = OFT_HEADER_SIZE + i * 4;
-                                o.get(p..p + 4)
-                                    .and_then(|b| b.try_into().ok())
-                                    .map(u32::from_ne_bytes)
-                                    .unwrap_or(0)
-                            })
-                            .collect();
-                        return Ok(());
-                    }
-                }
+            if o.len() == OFT_HEADER_SIZE + (n * 4)
+                && o.starts_with(OFT_HEADER_STR)
+                && let Some(magic_bytes) = o.get(30..34)
+                && u32::from_ne_bytes(magic_bytes.try_into()?) == OFT_MAGIC
+            {
+                self.page_offsets = (0..n - 1)
+                    .map(|i| {
+                        let p = OFT_HEADER_SIZE + i * 4;
+                        o.get(p..p + 4)
+                            .and_then(|b| b.try_into().ok())
+                            .map(u32::from_ne_bytes)
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                return Ok(());
             }
         }
 
@@ -190,16 +190,16 @@ impl Index {
         let n = 2 + (self.word_count - 1) / ENTR_PER_PAGE;
         let expected_size = OFT_HEADER_SIZE as u64 + (n as u64 * 4);
 
-        if let Ok(om) = oft_path.metadata() {
-            if let Ok(im) = idx_path.metadata() {
-                let is_fresh = om
-                    .modified()
-                    .ok()
-                    .zip(im.modified().ok())
-                    .is_some_and(|(ot, it)| ot >= it);
-                if om.len() == expected_size && is_fresh {
-                    return Ok(());
-                }
+        if let Ok(om) = oft_path.metadata()
+            && let Ok(im) = idx_path.metadata()
+        {
+            let is_fresh = om
+                .modified()
+                .ok()
+                .zip(im.modified().ok())
+                .is_some_and(|(ot, it)| ot >= it);
+            if om.len() == expected_size && is_fresh {
+                return Ok(());
             }
         }
 
@@ -233,16 +233,12 @@ impl Index {
     }
 }
 
+#[derive(Default)]
 pub enum DictData {
+    #[default]
     None,
     Raw(Mmap),
-    Dz(Dictzip),
-}
-
-impl Default for DictData {
-    fn default() -> Self {
-        DictData::None
-    }
+    Dz(Box<Dictzip>),
 }
 
 #[derive(Default)]
@@ -312,7 +308,7 @@ impl Dictionary {
         let mut src = self.source.borrow_mut();
         if let DictSource::Path(ref base) = *src {
             let data = if let Ok(dz) = Dictzip::new(&base.with_extension("dict.dz")) {
-                DictData::Dz(dz)
+                DictData::Dz(Box::new(dz))
             } else if let Ok(raw) = try_mmap_file(&base.with_extension("dict")) {
                 DictData::Raw(raw)
             } else {
