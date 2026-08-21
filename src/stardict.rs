@@ -2,10 +2,11 @@ use anyhow::{Result, anyhow};
 use memchr::memchr;
 use memmap2::Mmap;
 use regex::bytes::Regex;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::env;
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::ConfigData;
@@ -51,41 +52,99 @@ impl Index {
 
         self.mapping = Some(try_mmap_file(path)?);
 
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("idx");
-        let mut oft = path.with_extension(format!("{ext}.oft"));
+        let mut oft_file_name = path.file_name().unwrap_or_default().to_os_string();
+        oft_file_name.push(".oft");
+        let oft = path.with_file_name(oft_file_name);
 
-        if self.ensure_oft(&oft, path).is_err() {
-            let cache_oft = self.cache_dir_oft_path(path);
-            if self.ensure_oft(&cache_oft, path).is_ok() {
-                oft = cache_oft;
-            }
+        if let Ok(offsets) = self.try_load_oft(&oft, path) {
+            self.page_offsets = offsets;
+            return Ok(());
         }
 
-        if let Ok(o) = try_mmap_file(&oft) {
-            let n = (2 + (count - 1) / ENTR_PER_PAGE) as usize;
-            if o.len() == OFT_HEADER_SIZE + (n * 4)
-                && o.starts_with(OFT_HEADER_STR)
-                && let Some(magic_bytes) = o.get(30..34)
-                && u32::from_ne_bytes(magic_bytes.try_into()?) == OFT_MAGIC
-            {
-                self.page_offsets = (0..n - 1)
-                    .map(|i| {
-                        let p = OFT_HEADER_SIZE + i * 4;
-                        o.get(p..p + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map(u32::from_ne_bytes)
-                            .unwrap_or(0)
-                    })
-                    .collect();
-                return Ok(());
-            }
+        let cache_oft = self.cache_dir_oft_path(path);
+        if let Ok(offsets) = self.try_load_oft(&cache_oft, path) {
+            self.page_offsets = offsets;
+            return Ok(());
         }
 
-        self.page_offsets = self
-            .entries()
-            .step_by(ENTR_PER_PAGE as usize)
-            .map(|e| (e.ptr - e.word.len() - 1) as u32)
-            .collect();
+        let (page_offsets, end_offset) = self.build_page_offsets();
+        if self.write_oft(&oft, &page_offsets, end_offset).is_err() {
+            let _ = self.write_oft(&cache_oft, &page_offsets, end_offset);
+        }
+        self.page_offsets = page_offsets;
+        Ok(())
+    }
+
+    fn try_load_oft(&self, oft_path: &Path, idx_path: &Path) -> Result<Vec<u32>> {
+        if self.word_count == 0 {
+            return Ok(Vec::new());
+        }
+        let n = (2 + (self.word_count - 1) / ENTR_PER_PAGE) as usize;
+        let expected_size = (OFT_HEADER_SIZE + (n * 4)) as u64;
+
+        let om = oft_path.metadata()?;
+        let im = idx_path.metadata()?;
+        let is_fresh = om
+            .modified()
+            .ok()
+            .zip(im.modified().ok())
+            .is_some_and(|(ot, it)| ot >= it);
+
+        if om.len() != expected_size || !is_fresh {
+            return Err(anyhow!("Stale or invalid oft size"));
+        }
+
+        let o = try_mmap_file(oft_path)?;
+        if o.len() == expected_size as usize
+            && o.starts_with(OFT_HEADER_STR)
+            && let Some(magic_bytes) = o.get(30..34)
+            && u32::from_ne_bytes(magic_bytes.try_into()?) == OFT_MAGIC
+        {
+            let raw_offsets = &o[OFT_HEADER_SIZE..OFT_HEADER_SIZE + (n - 1) * 4];
+            let mut offsets = Vec::with_capacity(n - 1);
+            for chunk in raw_offsets.as_chunks::<4>().0 {
+                offsets.push(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            return Ok(offsets);
+        }
+        Err(anyhow!("Invalid oft header"))
+    }
+
+    fn build_page_offsets(&self) -> (Vec<u32>, u32) {
+        if self.word_count == 0 {
+            return (Vec::new(), 0);
+        }
+        let map = self.mapping.as_deref().unwrap_or(&[]);
+        let trailer = 1 + self.trailer_size as usize;
+        let n = (2 + (self.word_count - 1) / ENTR_PER_PAGE) as usize;
+        let mut page_offsets = Vec::with_capacity(n.saturating_sub(1));
+
+        let mut curr = 0;
+        for i in 0..self.word_count {
+            if i % ENTR_PER_PAGE == 0 {
+                page_offsets.push(curr as u32);
+            }
+            if curr >= map.len() {
+                break;
+            }
+            let slice = &map[curr..];
+            curr += memchr(b'\0', slice).unwrap_or(slice.len()) + trailer;
+        }
+        (page_offsets, curr as u32)
+    }
+
+    fn write_oft(&self, oft_path: &Path, page_offsets: &[u32], end_offset: u32) -> Result<()> {
+        if let Some(parent) = oft_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut f = BufWriter::with_capacity(64 * 1024, File::create(oft_path)?);
+        f.write_all(OFT_HEADER_STR)?;
+        f.write_all(&OFT_MAGIC.to_ne_bytes())?;
+        for &offset in page_offsets {
+            f.write_all(&offset.to_ne_bytes())?;
+        }
+        f.write_all(&end_offset.to_ne_bytes())?;
+        f.flush()?;
         Ok(())
     }
 
@@ -182,55 +241,6 @@ impl Index {
         let name = idx_path.file_name().unwrap_or_default().to_string_lossy();
         base.join("sdb").join(format!("{name}.oft"))
     }
-
-    fn ensure_oft(&self, oft_path: &Path, idx_path: &Path) -> Result<()> {
-        if self.word_count == 0 {
-            return Ok(());
-        }
-        let n = 2 + (self.word_count - 1) / ENTR_PER_PAGE;
-        let expected_size = OFT_HEADER_SIZE as u64 + (n as u64 * 4);
-
-        if let Ok(om) = oft_path.metadata()
-            && let Ok(im) = idx_path.metadata()
-        {
-            let is_fresh = om
-                .modified()
-                .ok()
-                .zip(im.modified().ok())
-                .is_some_and(|(ot, it)| ot >= it);
-            if om.len() == expected_size && is_fresh {
-                return Ok(());
-            }
-        }
-
-        if let Some(parent) = oft_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut f = BufWriter::new(File::create(oft_path)?);
-        f.write_all(OFT_HEADER_STR)?;
-        f.write_all(&OFT_MAGIC.to_ne_bytes())?;
-
-        let map = self
-            .mapping
-            .as_deref()
-            .ok_or_else(|| anyhow!("Index not mapped"))?;
-        let trailer = 1 + self.trailer_size as usize;
-        let mut curr = 0;
-
-        for i in 0..self.word_count {
-            if i % ENTR_PER_PAGE == 0 {
-                f.write_all(&(curr as u32).to_ne_bytes())?;
-            }
-            if curr >= map.len() {
-                break;
-            }
-            let slice = &map[curr..];
-            curr += memchr(b'\0', slice).unwrap_or(slice.len()) + trailer;
-        }
-        f.write_all(&(curr as u32).to_ne_bytes())?;
-        f.flush()?;
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -254,7 +264,7 @@ pub struct Dictionary {
     pub bookname: String,
     pub idx: Index,
     pub syn: Index,
-    pub source: std::cell::RefCell<DictSource>,
+    pub source: RefCell<DictSource>,
     pub sametypesequence: String,
 }
 
@@ -264,8 +274,8 @@ impl Dictionary {
         let (mut wc, mut swc, mut is_64) = (0, 0, false);
         let mut sametype = String::new();
 
-        let reader = BufReader::new(File::open(path)?);
-        for line in reader.lines().map_while(Result::ok) {
+        let content = fs::read_to_string(path)?;
+        for line in content.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
                     "bookname" => bookname = v.trim().to_string(),
@@ -287,7 +297,7 @@ impl Dictionary {
             bookname,
             idx: Index::default(),
             syn: Index::default(),
-            source: std::cell::RefCell::new(DictSource::Path(base.clone())),
+            source: RefCell::new(DictSource::Path(base.clone())),
             sametypesequence: sametype,
         };
 
@@ -408,20 +418,25 @@ impl Dictionary {
             _ => return,
         };
 
-        let mut buf = vec![0; res.size as usize];
+        let mut dz_buf;
         let content = match data {
             DictData::Dz(dz) => {
-                if dz.read(&mut buf, res.offset) == res.size as usize {
-                    &buf[..]
+                dz_buf = vec![0; res.size as usize];
+                if dz.read(&mut dz_buf, res.offset) == res.size as usize {
+                    dz_buf.as_slice()
                 } else {
                     return;
                 }
             }
-            DictData::Raw(r) => r
-                .get(res.offset as usize..(res.offset + res.size as u64) as usize)
-                .unwrap_or(&[]),
-            _ => return,
+            DictData::Raw(r) => {
+                let start = res.offset as usize;
+                let end = start + res.size as usize;
+                r.get(start..end).unwrap_or(&[])
+            }
+            DictData::None => return,
         };
+
+        let mut writer = BufWriter::with_capacity(8192, out);
 
         let (cyan, reset) = if cfg.is_tty {
             ("\x1b[1;36m", "\x1b[0m")
@@ -431,13 +446,13 @@ impl Dictionary {
 
         if res.matched_word == res.real_word || res.real_word.is_empty() {
             let _ = writeln!(
-                out,
+                writer,
                 "{cyan}--- {} [{}] ---{reset}",
                 res.matched_word, self.bookname
             );
         } else {
             let _ = writeln!(
-                out,
+                writer,
                 "{cyan}--- {} -> {} [{}] ---{reset}",
                 res.matched_word, res.real_word, self.bookname
             );
@@ -450,23 +465,24 @@ impl Dictionary {
         }) {
             if typ.is_ascii_lowercase() {
                 if !cfg.disable_html && (typ == b'h' || typ == b'x') {
-                    render_html_to(seg, cfg.is_tty, out);
+                    render_html_to(seg, cfg.is_tty, &mut writer);
                 } else {
-                    let _ = out.write_all(seg);
+                    let _ = writer.write_all(seg);
                     if !seg.ends_with(b"\n") {
-                        let _ = out.write_all(b"\n");
+                        let _ = writer.write_all(b"\n");
                     }
                 }
             } else {
                 let _ = writeln!(
-                    out,
+                    writer,
                     "[binary format: '{}', {} bytes]",
                     typ as char,
                     seg.len()
                 );
             }
         }
-        let _ = writeln!(out);
+        let _ = writeln!(writer);
+        let _ = writer.flush();
     }
 }
 
@@ -538,7 +554,7 @@ mod tests {
 
         Dictionary {
             bookname: "MockDict".to_string(),
-            source: std::cell::RefCell::new(DictSource::Ready(DictData::Raw(mmap))),
+            source: RefCell::new(DictSource::Ready(DictData::Raw(mmap))),
             sametypesequence: sametype.to_string(),
             ..Default::default()
         }

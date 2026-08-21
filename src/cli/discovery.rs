@@ -31,16 +31,33 @@ pub fn discover_dictionaries(cfg: &ConfigData) -> Vec<Dictionary> {
     });
 
     let mut dicts = Vec::new();
-    let mut stack: Vec<_> = paths.into_iter().filter(|p| p.exists()).collect();
-    while let Some(path) = stack.pop() {
-        if path.is_dir() {
-            if let Ok(e) = fs::read_dir(path) {
-                stack.extend(e.flatten().map(|e| e.path()));
-            }
-        } else if path.extension().is_some_and(|e| e == "ifo")
-            && let Ok(Some(d)) = Dictionary::load(&path, cfg) {
+    let mut dir_stack = Vec::new();
+
+    for p in paths {
+        if p.is_dir() {
+            dir_stack.push(p);
+        } else if p.extension().is_some_and(|e| e == "ifo")
+            && let Ok(Some(d)) = Dictionary::load(&p, cfg)
+        {
+            dicts.push(d);
+        }
+    }
+
+    while let Some(dir) = dir_stack.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dir_stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "ifo")
+                && let Ok(Some(d)) = Dictionary::load(&path, cfg)
+            {
                 dicts.push(d);
             }
+        }
     }
 
     dicts.sort_by_cached_key(|d| d.bookname.to_lowercase());

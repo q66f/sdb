@@ -43,22 +43,20 @@ impl Dictzip {
         let mut pos = 12;
         let end = (pos + get_u16(10) as usize).min(map.len());
         let (mut clen, mut ccnt) = (0, 0);
-        let mut csz = Vec::new();
+        let mut chunk_sizes_pos = 0;
 
         while pos + 4 <= end {
             let sublen = get_u16(pos + 2) as usize;
             if map.get(pos..pos + 2) == Some(b"RA") {
                 clen = get_u16(pos + 6) as u32;
                 ccnt = get_u16(pos + 8) as u32;
-                csz = (0..ccnt as usize)
-                    .map(|i| get_u16(pos + 10 + i * 2) as usize)
-                    .collect();
+                chunk_sizes_pos = pos + 10;
                 break;
             }
             pos += 4 + sublen;
         }
 
-        ensure!(ccnt > 0, "Missing dictzip chunks");
+        ensure!(ccnt > 0 && chunk_sizes_pos > 0, "Missing dictzip chunks");
         pos = end;
 
         if map[3] & 0x08 != 0 {
@@ -79,7 +77,8 @@ impl Dictzip {
 
         let mut coff = Vec::with_capacity(ccnt as usize + 1);
         coff.push(pos);
-        for &sz in &csz {
+        for i in 0..ccnt as usize {
+            let sz = get_u16(chunk_sizes_pos + i * 2) as usize;
             pos += sz;
             coff.push(pos);
         }
