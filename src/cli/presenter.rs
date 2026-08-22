@@ -1,20 +1,36 @@
 use std::env;
-use std::io::{Write, stdout};
+use std::io::{self, Write, stdout};
 use std::process::{Command, Stdio};
 
 use sdb::config::ConfigData;
 use sdb::stardict::{Dictionary, SearchResult};
 use sdb::utils::split_shell_words;
 
-pub fn print_candidates(results: &[SearchResult], dicts: &[Dictionary]) {
+pub enum SelectionAction {
+    Selected,
+    FollowUp(String),
+    Skipped,
+}
+
+pub fn write_candidates(
+    out: &mut dyn Write,
+    results: &[SearchResult],
+    dicts: &[Dictionary],
+) -> io::Result<()> {
     for (i, res) in results.iter().enumerate() {
         let display = if res.matched_word == res.real_word {
-            res.matched_word.clone()
+            &res.matched_word
         } else {
-            format!("{} -> {}", res.matched_word, res.real_word)
+            &format!("{} -> {}", res.matched_word, res.real_word)
         };
-        println!("{:2}: {display} [{}]", i, dicts[res.dict_idx].bookname);
+        writeln!(out, "{:2}: {display} [{}]", i, dicts[res.dict_idx].bookname)?;
     }
+    Ok(())
+}
+
+pub fn print_candidates(results: &[SearchResult], dicts: &[Dictionary]) {
+    let mut out = stdout().lock();
+    let _ = write_candidates(&mut out, results, dicts);
 }
 
 pub fn parse_selection(input: &str, max: usize) -> Vec<usize> {
@@ -29,6 +45,9 @@ pub fn parse_selection(input: &str, max: usize) -> Vec<usize> {
         .filter(|s| !s.is_empty())
     {
         if let Some((s_str, e_str)) = part.split_once('-') {
+            if s_str.is_empty() && e_str.is_empty() {
+                continue;
+            }
             let s = if s_str.is_empty() {
                 0
             } else {
@@ -59,6 +78,28 @@ pub fn parse_selection(input: &str, max: usize) -> Vec<usize> {
     sel.sort_unstable();
     sel.dedup();
     sel
+}
+
+pub fn resolve_selection(
+    results: &[SearchResult],
+    dicts: &[Dictionary],
+    cfg: &ConfigData,
+    choice: &str,
+) -> SelectionAction {
+    if choice == "*" {
+        display_results(results.iter(), dicts, cfg);
+        SelectionAction::Selected
+    } else if choice.is_empty() {
+        SelectionAction::Skipped
+    } else {
+        let sel = parse_selection(choice, results.len());
+        if !sel.is_empty() {
+            display_results(sel.into_iter().map(|i| &results[i]), dicts, cfg);
+            SelectionAction::Selected
+        } else {
+            SelectionAction::FollowUp(choice.to_string())
+        }
+    }
 }
 
 pub fn display_results<'a, I>(results: I, dicts: &[Dictionary], cfg: &ConfigData)
@@ -121,10 +162,11 @@ mod tests {
         assert_eq!(parse_selection("apple", total), Vec::<usize>::new());
         assert_eq!(parse_selection("", total), Vec::<usize>::new());
         assert_eq!(parse_selection("*", total), Vec::<usize>::new());
+        assert_eq!(parse_selection("-", total), Vec::<usize>::new());
     }
 
     #[test]
-    fn test_print_candidates_format() {
+    fn test_write_candidates_format() {
         let dicts = vec![
             Dictionary {
                 bookname: "DictA".to_string(),
@@ -160,21 +202,10 @@ mod tests {
             },
         ];
 
-        let mut lines = Vec::new();
-        for (i, res) in results.iter().enumerate() {
-            let display = if res.matched_word == res.real_word {
-                res.matched_word.clone()
-            } else {
-                format!("{} -> {}", res.matched_word, res.real_word)
-            };
-            lines.push(format!(
-                "{:2}: {display} [{}]",
-                i, dicts[res.dict_idx].bookname
-            ));
-        }
-
-        assert_eq!(lines[0], " 0: APE [DictA]");
-        assert_eq!(lines[1], " 1: ape [DictB]");
-        assert_eq!(lines[2], " 2: apples -> apple [DictA]");
+        let mut buf = Vec::new();
+        write_candidates(&mut buf, &results, &dicts).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let expected = " 0: APE [DictA]\n 1: ape [DictB]\n 2: apples -> apple [DictA]\n";
+        assert_eq!(output, expected);
     }
 }

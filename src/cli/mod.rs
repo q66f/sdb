@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use discovery::discover_dictionaries;
-use presenter::{display_results, parse_selection, print_candidates};
+use presenter::{SelectionAction, display_results, print_candidates, resolve_selection};
+use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::{Config, Editor};
 use sdb::config::ConfigData;
@@ -26,57 +27,16 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let hist_file = resolve_hist_file();
-    let mut rl = init_editor(&cfg, &hist_file);
+    let mut input = InputHandler::new(&cfg);
+    let mut query_source = QuerySource::new(&cfg.patterns);
     let mut spell_checker: Option<SpellChecker> = None;
-    let mut pattern_iter = cfg.patterns.iter();
-    let mut next_query: Option<String> = None;
+    let mut state = SessionState::default();
 
-    let mut has_match = false;
-    let mut has_error = false;
-
-    loop {
-        let w = if let Some(query) = next_query.take() {
-            query
-        } else if let Some(p) = pattern_iter.next() {
-            let p = p.trim();
-            if let Some(editor) = rl.as_mut() {
-                let _ = editor.add_history_entry(p);
-                let _ = editor.append_history(&hist_file);
-            }
-            p.to_string()
-        } else if cfg.patterns.is_empty() {
-            if let Some(editor) = rl.as_mut() {
-                match editor.readline("> ") {
-                    Ok(line) => {
-                        let t = line.trim();
-                        if t.is_empty() {
-                            continue;
-                        }
-                        let _ = editor.append_history(&hist_file);
-                        t.to_string()
-                    }
-                    _ => break,
-                }
-            } else {
-                let mut input = String::new();
-                if stdin().read_line(&mut input).unwrap_or(0) == 0 {
-                    break;
-                }
-                let t = input.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                t.to_string()
-            }
-        } else {
-            break;
-        };
-
+    while let Some(w) = query_source.next_query(&mut input) {
         let mut results = match search_word(&w, &dicts, &cfg, &mut spell_checker) {
             Some(res) => res,
             None => {
-                has_error = true;
+                state.record_error();
                 continue;
             }
         };
@@ -85,71 +45,182 @@ pub fn run() -> ExitCode {
             continue;
         }
 
-        has_match = true;
+        state.record_match();
         let all_same = rank_and_dedup(&mut results, &w);
 
-        if all_same || results.len() < 2 {
+        if all_same || results.len() < 2 || !input.is_interactive {
             display_results(results.iter(), &dicts, &cfg);
-        } else if cfg.is_stdin_tty && cfg.is_tty {
+        } else {
             print_candidates(&results, &dicts);
-
-            let choice_input = if let Some(editor) = rl.as_mut() {
-                editor
-                    .readline("Select (1 3, 4-, *) or type new word: ")
-                    .unwrap_or_default()
-            } else {
-                let mut ci = String::new();
-                let _ = stdin().read_line(&mut ci);
-                ci
-            };
-
-            let s = choice_input.trim();
-            if s == "*" {
-                display_results(results.iter(), &dicts, &cfg);
-            } else if s.is_empty() {
-                continue;
-            } else {
-                let sel = parse_selection(s, results.len());
-                if !sel.is_empty() {
-                    display_results(sel.into_iter().map(|i| &results[i]), &dicts, &cfg);
-                } else {
-                    if let Some(editor) = rl.as_mut() {
-                        let _ = editor.add_history_entry(s);
-                        let _ = editor.append_history(&hist_file);
-                    }
-                    next_query = Some(s.to_string());
+            let choice = input.read_selection().unwrap_or_default();
+            match resolve_selection(&results, &dicts, &cfg, choice.trim()) {
+                SelectionAction::Selected | SelectionAction::Skipped => {}
+                SelectionAction::FollowUp(next) => {
+                    input.record_history(&next);
+                    query_source.queue_query(next);
                 }
             }
-        } else {
-            display_results(results.iter(), &dicts, &cfg);
         }
     }
 
-    if let Some(editor) = rl.as_mut() {
-        let _ = std::fs::create_dir_all(hist_file.parent().unwrap_or(Path::new(".")));
-        let _ = editor.save_history(&hist_file);
+    state.exit_code()
+}
+
+struct QuerySource<'a> {
+    args_iter: std::slice::Iter<'a, String>,
+    has_cli_patterns: bool,
+    pending: Option<String>,
+}
+
+impl<'a> QuerySource<'a> {
+    fn new(patterns: &'a [String]) -> Self {
+        Self {
+            args_iter: patterns.iter(),
+            has_cli_patterns: !patterns.is_empty(),
+            pending: None,
+        }
     }
 
-    if has_error {
-        ExitCode::from(2)
-    } else if has_match {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    fn queue_query(&mut self, word: String) {
+        self.pending = Some(word);
+    }
+
+    fn next_query(&mut self, input: &mut InputHandler) -> Option<String> {
+        if let Some(query) = self.pending.take() {
+            return Some(query);
+        }
+
+        if let Some(p) = self.args_iter.next() {
+            let trimmed = p.trim();
+            input.record_history(trimmed);
+            return Some(trimmed.to_string());
+        }
+
+        if self.has_cli_patterns {
+            return None;
+        }
+
+        input.read_query()
     }
 }
 
-fn init_editor(cfg: &ConfigData, hist_file: &Path) -> Option<Editor<(), DefaultHistory>> {
-    if !cfg.is_stdin_tty || !cfg.is_tty {
-        return None;
+struct InputHandler {
+    editor: Option<Editor<(), DefaultHistory>>,
+    hist_file: PathBuf,
+    pub is_interactive: bool,
+}
+
+impl InputHandler {
+    fn new(cfg: &ConfigData) -> Self {
+        let hist_file = resolve_hist_file();
+        let is_interactive = cfg.is_stdin_tty && cfg.is_tty;
+        let editor = if is_interactive {
+            init_editor(&hist_file)
+        } else {
+            None
+        };
+        Self {
+            editor,
+            hist_file,
+            is_interactive,
+        }
     }
 
+    fn read_query(&mut self) -> Option<String> {
+        if let Some(editor) = self.editor.as_mut() {
+            loop {
+                match editor.readline("> ") {
+                    Ok(line) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let _ = editor.add_history_entry(trimmed);
+                        return Some(trimmed.to_string());
+                    }
+                    Err(ReadlineError::Interrupted) => continue,
+                    Err(ReadlineError::Eof) | Err(_) => return None,
+                }
+            }
+        } else {
+            let mut input = String::new();
+            while stdin().read_line(&mut input).unwrap_or(0) > 0 {
+                let trimmed = input.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+                input.clear();
+            }
+            None
+        }
+    }
+
+    fn read_selection(&mut self) -> Option<String> {
+        if let Some(editor) = self.editor.as_mut() {
+            match editor.readline("Select (1 3, 4-, *) or type new word: ") {
+                Ok(line) => Some(line.trim().to_string()),
+                Err(ReadlineError::Interrupted) => Some(String::new()),
+                Err(ReadlineError::Eof) | Err(_) => None,
+            }
+        } else {
+            let mut input = String::new();
+            if stdin().read_line(&mut input).unwrap_or(0) == 0 {
+                None
+            } else {
+                Some(input.trim().to_string())
+            }
+        }
+    }
+
+    fn record_history(&mut self, entry: &str) {
+        if let Some(editor) = self.editor.as_mut() {
+            let _ = editor.add_history_entry(entry);
+        }
+    }
+}
+
+impl Drop for InputHandler {
+    fn drop(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            let _ = std::fs::create_dir_all(self.hist_file.parent().unwrap_or(Path::new(".")));
+            let _ = editor.save_history(&self.hist_file);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionState {
+    has_match: bool,
+    has_error: bool,
+}
+
+impl SessionState {
+    fn record_match(&mut self) {
+        self.has_match = true;
+    }
+
+    fn record_error(&mut self) {
+        self.has_error = true;
+    }
+
+    fn exit_code(self) -> ExitCode {
+        if self.has_error {
+            ExitCode::from(2)
+        } else if self.has_match {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn init_editor(hist_file: &Path) -> Option<Editor<(), DefaultHistory>> {
     let hist_size = env::var("SDB_HISTSIZE")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
 
-    let mut builder = Config::builder().auto_add_history(true);
+    let mut builder = Config::builder().auto_add_history(false);
     if let Ok(b) = builder.clone().max_history_size(hist_size) {
         builder = b;
     }
