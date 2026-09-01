@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow};
 use memchr::memchr;
 use memmap2::Mmap;
 use regex::bytes::Regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::env;
@@ -97,14 +98,18 @@ impl Index {
         let o = try_mmap_file(oft_path)?;
         if o.len() == expected_size as usize
             && o.starts_with(OFT_HEADER_STR)
-            && let Some(magic_bytes) = o.get(30..34)
-            && u32::from_ne_bytes(magic_bytes.try_into()?) == OFT_MAGIC
+            && o.get(30..34)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_ne_bytes)
+                == Some(OFT_MAGIC)
         {
             let raw_offsets = &o[OFT_HEADER_SIZE..OFT_HEADER_SIZE + (n - 1) * 4];
-            let mut offsets = Vec::with_capacity(n - 1);
-            for chunk in raw_offsets.as_chunks::<4>().0 {
-                offsets.push(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
+            let offsets = raw_offsets
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_ne_bytes(*chunk))
+                .collect();
             return Ok(offsets);
         }
         Err(anyhow!("Invalid oft header"))
@@ -115,7 +120,7 @@ impl Index {
             return (Vec::new(), 0);
         }
         let map = self.mapping.as_deref().unwrap_or(&[]);
-        let trailer = 1 + self.trailer_size as usize;
+        let trailer = 1 + usize::from(self.trailer_size);
         let n = (2 + (self.word_count - 1) / ENTR_PER_PAGE) as usize;
         let mut page_offsets = Vec::with_capacity(n.saturating_sub(1));
 
@@ -150,7 +155,7 @@ impl Index {
 
     fn entries(&self) -> impl Iterator<Item = IndexEntry<'_>> {
         let map = self.mapping.as_deref().unwrap_or(&[]);
-        let trailer = 1 + self.trailer_size as usize;
+        let trailer = 1 + usize::from(self.trailer_size);
         let mut curr = 0;
         std::iter::from_fn(move || {
             if curr >= map.len() {
@@ -172,7 +177,7 @@ impl Index {
         let remaining = (n % ENTR_PER_PAGE) as usize;
         let map = self.mapping.as_deref().unwrap_or(&[]);
         let mut curr = self.page_offsets.get(page_idx).copied().unwrap_or(0) as usize;
-        let trailer = 1 + self.trailer_size as usize;
+        let trailer = 1 + usize::from(self.trailer_size);
 
         let mut it = std::iter::from_fn(move || {
             if curr >= map.len() {
@@ -213,13 +218,13 @@ impl Index {
                 .get(ptr..ptr + 4)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_be_bytes)
-                .unwrap_or(0) as u64;
+                .unwrap_or(0);
             let size = map
                 .get(ptr + 4..ptr + 8)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_be_bytes)
                 .unwrap_or(0);
-            (offset, size)
+            (u64::from(offset), size)
         }
     }
 
@@ -229,7 +234,8 @@ impl Index {
             .and_then(|m| m.get(ptr..ptr + 4))
             .and_then(|b| b.try_into().ok())
             .map(u32::from_be_bytes)
-            .unwrap_or(0) as u64
+            .map(u64::from)
+            .unwrap_or(0)
     }
 
     fn cache_dir_oft_path(&self, idx_path: &Path) -> PathBuf {
@@ -402,8 +408,8 @@ impl Dictionary {
             let (o, s) = self.idx.read_data_ptr(re.ptr);
             results.push(SearchResult {
                 dict_idx,
-                matched_word: String::from_utf8_lossy(matched).into(),
-                real_word: String::from_utf8_lossy(re.word).into(),
+                matched_word: String::from_utf8_lossy(matched).into_owned(),
+                real_word: String::from_utf8_lossy(re.word).into_owned(),
                 offset: o,
                 size: s,
             });
@@ -418,12 +424,11 @@ impl Dictionary {
             _ => return,
         };
 
-        let mut dz_buf;
         let content = match data {
             DictData::Dz(dz) => {
-                dz_buf = vec![0; res.size as usize];
-                if dz.read(&mut dz_buf, res.offset) == res.size as usize {
-                    dz_buf.as_slice()
+                let mut buf = vec![0; res.size as usize];
+                if dz.read(&mut buf, res.offset) == res.size as usize {
+                    Cow::Owned(buf)
                 } else {
                     return;
                 }
@@ -431,7 +436,10 @@ impl Dictionary {
             DictData::Raw(r) => {
                 let start = res.offset as usize;
                 let end = start + res.size as usize;
-                r.get(start..end).unwrap_or(&[])
+                match r.get(start..end) {
+                    Some(slice) => Cow::Borrowed(slice),
+                    None => return,
+                }
             }
             DictData::None => return,
         };
@@ -458,13 +466,9 @@ impl Dictionary {
             );
         }
 
-        for (typ, seg) in (Segments {
-            data: content,
-            seq: self.sametypesequence.as_bytes(),
-            use_seq: !self.sametypesequence.is_empty(),
-        }) {
+        for (typ, seg) in Segments::new(&content, self.sametypesequence.as_bytes()) {
             if typ.is_ascii_lowercase() {
-                if !cfg.disable_html && (typ == b'h' || typ == b'x') {
+                if !cfg.disable_html && matches!(typ, b'h' | b'x') {
                     render_html_to(seg, cfg.is_tty, &mut writer);
                 } else {
                     let _ = writer.write_all(seg);
@@ -492,8 +496,19 @@ struct Segments<'a> {
     use_seq: bool,
 }
 
+impl<'a> Segments<'a> {
+    fn new(data: &'a [u8], seq: &'a [u8]) -> Self {
+        Self {
+            data,
+            seq,
+            use_seq: !seq.is_empty(),
+        }
+    }
+}
+
 impl<'a> Iterator for Segments<'a> {
     type Item = (u8, &'a [u8]);
+
     fn next(&mut self) -> Option<Self::Item> {
         if self.data.is_empty() {
             return None;
