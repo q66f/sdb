@@ -37,5 +37,5 @@ MIT (7): cfg_aliases, endian-type, nibble_vec, nix, radix_trie, rustyline, simd-
 MIT OR Unlicense (2): aho-corasick, memchr
 MPL-2.0 (1): spellbook
 Unlicense (1): sdb
-Zlib (1): foldhash
+Zlib (2): foldhash, zlib-rs
 ```
