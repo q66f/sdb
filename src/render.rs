@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt::Write as FmtWrite;
 use std::io::Write;
 
 const ANSI_BOLD_ON: &str = "\x1b[1m";
@@ -265,6 +266,17 @@ static NAMED_ENTITIES: &[(&str, char)] = &[
     ("zwnj", '\u{200C}'),
 ];
 
+fn is_block_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("p")
+        || name.eq_ignore_ascii_case("div")
+        || name.eq_ignore_ascii_case("blockquote")
+        || name.eq_ignore_ascii_case("tr")
+}
+
+fn is_heading_tag(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'h' | b'H', b'1'..=b'6'])
+}
+
 fn decode_entity(ent: &str) -> Option<char> {
     if ent.is_empty() {
         return None;
@@ -273,18 +285,20 @@ fn decode_entity(ent: &str) -> Option<char> {
     if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
         return u32::from_str_radix(hex, 16)
             .ok()
-            .and_then(|cp| if cp != 0 { char::from_u32(cp) } else { None });
+            .and_then(char::from_u32)
+            .filter(|&c| c != '\0');
     }
 
     if let Some(dec) = ent.strip_prefix('#') {
         return dec
             .parse::<u32>()
             .ok()
-            .and_then(|cp| if cp != 0 { char::from_u32(cp) } else { None });
+            .and_then(char::from_u32)
+            .filter(|&c| c != '\0');
     }
 
     NAMED_ENTITIES
-        .binary_search_by_key(&ent, |&(k, _)| k)
+        .binary_search_by(|&(k, _)| k.cmp(ent))
         .ok()
         .map(|idx| NAMED_ENTITIES[idx].1)
 }
@@ -360,11 +374,9 @@ impl<'a> HtmlTokenizer<'a> {
         let tag_content = rem[1..end].trim();
         self.pos += end + 1;
 
-        let is_close = tag_content.starts_with('/');
-        let tag_body = if is_close {
-            &tag_content[1..]
-        } else {
-            tag_content
+        let (tag_body, is_close) = match tag_content.strip_prefix('/') {
+            Some(rest) => (rest, true),
+            None => (tag_content, false),
         };
 
         let tag_name = tag_body
@@ -454,19 +466,20 @@ impl<'a> Iterator for HtmlTokenizer<'a> {
             }
 
             if rem.starts_with('&')
-                && let Some(token) = self.consume_entity(rem)
-            {
-                return Some(token);
-            }
+                && let Some(token) = self.consume_entity(rem) {
+                    return Some(token);
+                }
 
-            let next_special = rem.find(['<', '&']).unwrap_or(rem.len());
+            let next_special = rem
+                .find(['<', '&'])
+                .unwrap_or(rem.len());
             if next_special > 0 {
                 let text = &rem[..next_special];
                 self.pos += next_special;
                 return Some(Token::Text(text));
             }
 
-            let ch = rem.chars().next().unwrap();
+            let ch = rem.chars().next()?;
             self.pos += ch.len_utf8();
             return Some(Token::Char(ch));
         }
@@ -494,11 +507,11 @@ struct TerminalRenderer<'a, W: Write + ?Sized> {
 }
 
 impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
-    fn new(is_tty: bool, out: &'a mut W) -> Self {
+    fn new(is_tty: bool, capacity: usize, out: &'a mut W) -> Self {
         Self {
             out,
             is_tty,
-            buffer: String::with_capacity(4096),
+            buffer: String::with_capacity(capacity.min(4096)),
             list_stack: Vec::new(),
             indent: 0,
             newlines: 2,
@@ -611,15 +624,9 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
             self.push_underline();
         } else if name.eq_ignore_ascii_case("br") {
             self.ensure_newlines(1);
-        } else if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "p" | "div" | "blockquote" | "tr"
-        ) {
+        } else if is_block_tag(name) {
             self.ensure_newlines(2);
-        } else if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-        ) {
+        } else if is_heading_tag(name) {
             self.ensure_newlines(2);
             self.push_bold();
         } else if name.eq_ignore_ascii_case("ul") {
@@ -644,10 +651,9 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
                     }
                     ListKind::Ordered(count) => {
                         *count += 1;
-                        let marker = format!("{}. ", count);
-                        let len = marker.chars().count();
-                        self.buffer.push_str(&marker);
-                        len
+                        let start_len = self.buffer.len();
+                        let _ = write!(self.buffer, "{}. ", count);
+                        self.buffer[start_len..].chars().count()
                     }
                 };
                 self.indent = base_indent + marker_len;
@@ -664,16 +670,10 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
             self.pop_italic();
         } else if name.eq_ignore_ascii_case("u") {
             self.pop_underline();
-        } else if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-        ) {
+        } else if is_heading_tag(name) {
             self.pop_bold();
             self.ensure_newlines(2);
-        } else if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "p" | "div" | "blockquote" | "tr"
-        ) {
+        } else if is_block_tag(name) {
             self.ensure_newlines(2);
         } else if name.eq_ignore_ascii_case("ul") || name.eq_ignore_ascii_case("ol") {
             self.list_stack.pop();
@@ -693,7 +693,7 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
 
 pub fn render_html_to<W: Write + ?Sized>(data: &[u8], is_tty: bool, out: &mut W) {
     let input: Cow<'_, str> = String::from_utf8_lossy(data);
-    let mut renderer = TerminalRenderer::new(is_tty, out);
+    let mut renderer = TerminalRenderer::new(is_tty, input.len(), out);
     let tokenizer = HtmlTokenizer::new(&input);
 
     for token in tokenizer {
@@ -733,6 +733,13 @@ mod tests {
         assert!(output.contains("\x1b[1mbold\x1b[22m"));
         assert!(output.contains("\x1b[3mitalic\x1b[23m"));
         assert!(output.contains("\x1b[4munderline\x1b[24m"));
+    }
+
+    #[test]
+    fn test_ordered_list() {
+        let output = render("<ol><li>one</li><li>two</li></ol>", false);
+        assert!(output.contains("1. one"));
+        assert!(output.contains("2. two"));
     }
 
     #[test]
