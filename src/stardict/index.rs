@@ -158,14 +158,15 @@ impl Index {
             }
         } else {
             let tb = target.as_bytes();
-            // Start before the first equal page header: matches can span pages.
+            // StarDict sorts case-insensitively, even when a lookup requires exact case.
+            // Start before the first equal page header because matches can span pages.
             let page = self.page_offsets.partition_point(|&off| {
                 let w = self
                     .mapping
                     .as_deref()
                     .and_then(|m| m.get(off as usize..))
                     .unwrap_or(&[]);
-                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], strict_case) == Ordering::Greater
+                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], false) == Ordering::Greater
             });
 
             let Some(&offset) = self.page_offsets.get(page.saturating_sub(1)) else {
@@ -173,11 +174,10 @@ impl Index {
             };
 
             for e in self.entries_at(offset as usize) {
-                let ord = compare(tb, e.word, strict_case);
-                if ord == Ordering::Equal {
-                    visit(e);
-                } else if ord == Ordering::Less && e.word.cmp(tb) == Ordering::Greater {
-                    break;
+                match compare(tb, e.word, false) {
+                    Ordering::Equal if !strict_case || tb == e.word => visit(e),
+                    Ordering::Less => break,
+                    _ => {}
                 }
             }
         }
@@ -337,6 +337,20 @@ mod tests {
             offsets.push(index.read_data_ptr(entry.ptr).0);
         });
         assert_eq!(offsets, (0..u64::from(count)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn strict_lookup_follows_case_insensitive_index_order() {
+        let mut data = Vec::new();
+        for word in [b"apple".as_slice(), b"Bee", b"bee", b"cat"] {
+            data.extend_from_slice(word);
+            data.extend_from_slice(&[0; 9]);
+        }
+
+        let index = mock_index(&data, 4, 8);
+        let mut matches = Vec::new();
+        index.for_each_match("Bee", None, true, |entry| matches.push(entry.word.to_vec()));
+        assert_eq!(matches, [b"Bee"]);
     }
 
     #[test]
