@@ -37,15 +37,18 @@ pub fn fold_latin1(word: &str) -> String {
 }
 
 pub fn normalize_word(word: &str, accurate_accent: bool, unicode_lower: bool) -> String {
-    let mut w = word.to_string();
-    if !accurate_accent {
-        w = fold_latin1(&w);
-    }
+    let word = if accurate_accent {
+        word.to_string()
+    } else {
+        fold_latin1(word)
+    };
     if unicode_lower {
-        w = w.to_lowercase();
+        word.to_lowercase()
+    } else {
+        word
     }
-    w
 }
+
 pub fn split_shell_words(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
