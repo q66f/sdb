@@ -76,7 +76,7 @@ impl SpellChecker {
             }
         }
 
-        if !langs.contains(&"en_US".to_string()) {
+        if !langs.iter().any(|lang| lang == "en_US") {
             langs.push("en_US".to_string());
         }
 
