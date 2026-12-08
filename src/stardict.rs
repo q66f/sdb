@@ -84,9 +84,9 @@ impl Dictionary {
 
         if !cfg.list_only {
             d.idx
-                .load(&base.with_extension("idx"), wc, if is_64 { 12 } else { 8 })?;
+                .load(&path.with_extension("idx"), wc, if is_64 { 12 } else { 8 })?;
             if swc > 0 {
-                d.syn.load(&base.with_extension("syn"), swc, 4)?;
+                d.syn.load(&path.with_extension("syn"), swc, 4)?;
             }
         } else {
             d.idx.word_count = wc;
@@ -98,9 +98,9 @@ impl Dictionary {
     fn ensure_data(&self) {
         let mut src = self.source.borrow_mut();
         if let DictSource::Path(ref base) = *src {
-            let data = if let Ok(dz) = Dictzip::new(&base.with_extension("dict.dz")) {
+            let data = if let Ok(dz) = Dictzip::new(&append_suffix(base, ".dict.dz")) {
                 DictData::Dz(Box::new(dz))
-            } else if let Ok(raw) = try_mmap_file(&base.with_extension("dict")) {
+            } else if let Ok(raw) = try_mmap_file(&append_suffix(base, ".dict")) {
                 DictData::Raw(raw)
             } else {
                 DictData::None
@@ -181,6 +181,12 @@ impl Dictionary {
         let _ = writeln!(writer);
         let _ = writer.flush();
     }
+}
+
+fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut path = base.as_os_str().to_os_string();
+    path.push(suffix);
+    path.into()
 }
 
 struct Segments<'a> {
