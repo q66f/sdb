@@ -158,18 +158,21 @@ impl Index {
             }
         } else {
             let tb = target.as_bytes();
-            let it = self.page_offsets.partition_point(|&off| {
+            // Start before the first equal page header: matches can span pages.
+            let page = self.page_offsets.partition_point(|&off| {
                 let w = self
                     .mapping
                     .as_deref()
                     .and_then(|m| m.get(off as usize..))
                     .unwrap_or(&[]);
-                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], strict_case) != Ordering::Less
+                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], strict_case) == Ordering::Greater
             });
 
-            let start_idx = (it.saturating_sub(1) * ENTR_PER_PAGE as usize) as u32;
+            let Some(&offset) = self.page_offsets.get(page.saturating_sub(1)) else {
+                return;
+            };
 
-            for e in self.entries_from(start_idx) {
+            for e in self.entries_at(offset as usize) {
                 let ord = compare(tb, e.word, strict_case);
                 if ord == Ordering::Equal {
                     visit(e);
@@ -294,5 +297,41 @@ impl Dictionary {
                 });
         }
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_index(data: &[u8], word_count: u32, trailer_size: u8) -> Index {
+        let mut mapping = memmap2::MmapMut::map_anon(data.len()).unwrap();
+        mapping.copy_from_slice(data);
+        let mut index = Index {
+            mapping: Some(mapping.make_read_only().unwrap()),
+            word_count,
+            trailer_size,
+            ..Index::default()
+        };
+        index.page_offsets = index.build_page_offsets().0;
+        index
+    }
+
+    #[test]
+    fn exact_lookup_includes_matches_before_equal_page_headers() {
+        let count = 2 * ENTR_PER_PAGE + 1;
+        let mut data = Vec::new();
+        for n in 0..count {
+            data.extend_from_slice(b"same\0");
+            data.extend_from_slice(&n.to_be_bytes());
+            data.extend_from_slice(&1u32.to_be_bytes());
+        }
+
+        let index = mock_index(&data, count, 8);
+        let mut offsets = Vec::new();
+        index.for_each_match("same", None, false, |entry| {
+            offsets.push(index.read_data_ptr(entry.ptr).0);
+        });
+        assert_eq!(offsets, (0..u64::from(count)).collect::<Vec<_>>());
     }
 }
