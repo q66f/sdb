@@ -27,13 +27,8 @@ pub fn search_word(
         None
     };
 
-    let search_targets = build_search_targets(word, cfg);
     let mut all_results = Vec::new();
-    for target in &search_targets {
-        for (idx, d) in dicts.iter().enumerate() {
-            all_results.extend(d.lookup(target, re.as_ref(), idx, cfg));
-        }
-    }
+    lookup_into(word, dicts, cfg, re.as_ref(), &mut all_results);
 
     if all_results.is_empty() {
         if cfg.is_tty {
@@ -49,20 +44,9 @@ pub fn search_word(
                 let mut valid_sugs = Vec::new();
 
                 for sug in suggestions.into_iter().take(15) {
-                    let sug_targets = build_search_targets(&sug, cfg);
-                    let mut found_in_dicts = false;
-
-                    for target in &sug_targets {
-                        for (idx, d) in dicts.iter().enumerate() {
-                            let res = d.lookup(target, None, idx, cfg);
-                            if !res.is_empty() {
-                                all_results.extend(res);
-                                found_in_dicts = true;
-                            }
-                        }
-                    }
-
-                    if found_in_dicts {
+                    let before = all_results.len();
+                    lookup_into(&sug, dicts, cfg, None, &mut all_results);
+                    if all_results.len() > before {
                         valid_sugs.push(sug);
                     }
                 }
@@ -77,6 +61,20 @@ pub fn search_word(
     }
 
     Some(all_results)
+}
+
+fn lookup_into(
+    word: &str,
+    dicts: &[Dictionary],
+    cfg: &ConfigData,
+    re: Option<&regex::bytes::Regex>,
+    results: &mut Vec<SearchResult>,
+) {
+    for target in build_search_targets(word, cfg) {
+        for (idx, dict) in dicts.iter().enumerate() {
+            results.extend(dict.lookup(&target, re, idx, cfg));
+        }
+    }
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
