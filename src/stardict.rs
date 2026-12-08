@@ -234,18 +234,13 @@ impl<'a> Iterator for Segments<'a> {
                     .get(pos + if is_last { 0 } else { 1 }..)
                     .unwrap_or(&[]),
             )
-        } else if typ.is_ascii_uppercase() {
-            let sz = self
-                .data
-                .get(..4)
-                .and_then(|b| b.try_into().ok())
-                .map(u32::from_be_bytes)
-                .unwrap_or(0) as usize;
-            let sz = sz.min(self.data.len().saturating_sub(4));
-            (
-                &self.data[4..4 + sz],
-                self.data.get(4 + sz..).unwrap_or(&[]),
-            )
+        } else if typ.is_ascii_uppercase() && !is_last {
+            let Some((size, bytes)) = self.data.split_first_chunk::<4>() else {
+                self.data = &[];
+                return None;
+            };
+            let size = (u32::from_be_bytes(*size) as usize).min(bytes.len());
+            bytes.split_at(size)
         } else {
             (self.data, [].as_slice())
         };
@@ -375,6 +370,21 @@ mod tests {
 
         let output = String::from_utf8(out).unwrap();
         assert_eq!(output, "--- apples -> apple [MockDict] ---\ndefinition\n\n");
+    }
+
+    #[test]
+    fn test_segments_reads_last_binary_field_without_length() {
+        let fields: Vec<_> = Segments::new(b"meaning\0\x01\x02", b"mW").collect();
+        assert_eq!(
+            fields,
+            vec![(b'm', b"meaning".as_slice()), (b'W', b"\x01\x02")]
+        );
+    }
+
+    #[test]
+    fn test_segments_stops_at_truncated_binary_size() {
+        let fields: Vec<_> = Segments::new(b"mmeaning\0W\x01\x02", b"").collect();
+        assert_eq!(fields, vec![(b'm', b"meaning".as_slice())]);
     }
 
     #[test]
