@@ -109,7 +109,7 @@ impl Drop for QueryInput<'_> {
     fn drop(&mut self) {
         if let Some(editor) = self.editor.as_mut() {
             let _ = std::fs::create_dir_all(self.hist_file.parent().unwrap_or(Path::new(".")));
-            let _ = editor.save_history(&self.hist_file);
+            let _ = editor.append_history(&self.hist_file);
         }
     }
 }
@@ -129,9 +129,14 @@ fn init_editor(hist_file: &Path) -> Option<Editor<(), DefaultHistory>> {
     if let Some(parent) = hist_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if !hist_file.exists() {
-        let _ = std::fs::File::create(hist_file);
+    let mut history_file = std::fs::OpenOptions::new();
+    history_file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        history_file.mode(0o600);
     }
+    let _ = history_file.open(hist_file);
     let _ = editor.load_history(hist_file);
     Some(editor)
 }
