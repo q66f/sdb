@@ -104,26 +104,19 @@ impl Index {
     }
 
     fn build_page_offsets(&self) -> (Vec<u32>, u32) {
-        if self.word_count == 0 {
-            return (Vec::new(), 0);
-        }
-        let map = self.mapping.as_deref().unwrap_or(&[]);
-        let trailer = 1 + usize::from(self.trailer_size);
-        let n = (2 + (self.word_count - 1) / ENTR_PER_PAGE) as usize;
-        let mut page_offsets = Vec::with_capacity(n.saturating_sub(1));
-
-        let mut curr = 0;
-        for i in 0..self.word_count {
-            if i % ENTR_PER_PAGE == 0 {
-                page_offsets.push(curr as u32);
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        for (n, entry) in self
+            .entries_at(0)
+            .take(self.word_count as usize)
+            .enumerate()
+        {
+            if n % ENTR_PER_PAGE as usize == 0 {
+                pages.push(offset as u32);
             }
-            if curr >= map.len() {
-                break;
-            }
-            let slice = &map[curr..];
-            curr += memchr(b'\0', slice).unwrap_or(slice.len()) + trailer;
+            offset = entry.ptr + usize::from(self.trailer_size);
         }
-        (page_offsets, curr as u32)
+        (pages, offset as u32)
     }
 
     fn write_oft(&self, oft_path: &Path, page_offsets: &[u32], end_offset: u32) -> Result<()> {
@@ -183,21 +176,18 @@ impl Index {
         }
     }
 
-    fn entries_at(&self, mut curr: usize) -> impl Iterator<Item = IndexEntry<'_>> {
+    fn entries_at(&self, mut offset: usize) -> impl Iterator<Item = IndexEntry<'_>> {
         let map = self.mapping.as_deref().unwrap_or(&[]);
-        let trailer = 1 + usize::from(self.trailer_size);
+        let trailer_size = usize::from(self.trailer_size);
         std::iter::from_fn(move || {
-            if curr >= map.len() {
-                return None;
-            }
-            let slice = &map[curr..];
-            let len = memchr(b'\0', slice).unwrap_or(slice.len());
-            let entry = IndexEntry {
+            let slice = map.get(offset..)?;
+            let len = memchr(b'\0', slice)?;
+            let ptr = offset + len + 1;
+            offset = ptr + trailer_size;
+            (offset <= map.len()).then_some(IndexEntry {
                 word: &slice[..len],
-                ptr: curr + len + 1,
-            };
-            curr += len + trailer;
-            Some(entry)
+                ptr,
+            })
         })
     }
 
