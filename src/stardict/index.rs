@@ -123,15 +123,25 @@ impl Index {
         if let Some(parent) = oft_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let mut f = BufWriter::with_capacity(64 * 1024, File::create(oft_path)?);
-        f.write_all(OFT_HEADER_STR)?;
-        f.write_all(&OFT_MAGIC.to_ne_bytes())?;
-        for &offset in page_offsets {
-            f.write_all(&offset.to_ne_bytes())?;
+        let temp = oft_path.with_extension(format!("oft.{}.tmp", std::process::id()));
+        let file = File::create_new(&temp)?;
+        let result = (|| {
+            let mut f = BufWriter::with_capacity(64 * 1024, file);
+            f.write_all(OFT_HEADER_STR)?;
+            f.write_all(&OFT_MAGIC.to_ne_bytes())?;
+            for &offset in page_offsets {
+                f.write_all(&offset.to_ne_bytes())?;
+            }
+            f.write_all(&end_offset.to_ne_bytes())?;
+            f.flush()?;
+            drop(f);
+            fs::rename(&temp, oft_path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        f.write_all(&end_offset.to_ne_bytes())?;
-        f.flush()?;
-        Ok(())
+        result
     }
 
     fn for_each_match(
