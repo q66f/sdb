@@ -64,16 +64,16 @@ impl SpellChecker {
 
         let mut langs = Vec::new();
 
-        for env_var in &["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = env::var(env_var)
-                && let Some(base) = val.split('.').next()
-                && !base.is_empty()
-                && base != "C"
-                && base != "POSIX"
-            {
-                langs.push(base.to_string());
-                break;
-            }
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|name| env::var(name).ok())
+            .find(|value| !value.is_empty());
+        if let Some(base) = locale
+            .as_deref()
+            .and_then(|value| value.split(['.', '@']).next())
+            && !matches!(base, "" | "C" | "POSIX")
+        {
+            langs.push(base.to_string());
         }
 
         if !langs.iter().any(|lang| lang == "en_US") {
