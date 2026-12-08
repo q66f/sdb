@@ -6,61 +6,53 @@ use sdb::spell::SpellChecker;
 use sdb::stardict::{Dictionary, SearchResult};
 use sdb::utils::normalize_word;
 
-pub fn search_word(
+pub(super) struct SearchOutcome {
+    pub results: Vec<SearchResult>,
+    pub all_same: bool,
+    pub miss_suggestions: Option<Vec<String>>,
+}
+
+pub(super) fn search_word(
     word: &str,
     dicts: &[Dictionary],
     cfg: &ConfigData,
     spell_checker: &mut Option<SpellChecker>,
-) -> Option<Vec<SearchResult>> {
-    let re = if cfg.use_regex {
-        match RegexBuilder::new(word)
-            .case_insensitive(!cfg.strict_case)
-            .build()
-        {
-            Ok(r) => Some(r),
-            Err(e) => {
-                eprintln!("Invalid regex: {e}");
-                return None;
-            }
+) -> Result<SearchOutcome, regex::Error> {
+    let re = cfg
+        .use_regex
+        .then(|| {
+            RegexBuilder::new(word)
+                .case_insensitive(!cfg.strict_case)
+                .build()
+        })
+        .transpose()?;
+
+    let mut results = Vec::new();
+    lookup_into(word, dicts, cfg, re.as_ref(), &mut results);
+    let missed = results.is_empty();
+    let mut suggestions = Vec::new();
+
+    if missed && !cfg.use_regex && !cfg.disable_spell {
+        if spell_checker.is_none() {
+            *spell_checker = SpellChecker::new().ok();
         }
-    } else {
-        None
-    };
-
-    let mut all_results = Vec::new();
-    lookup_into(word, dicts, cfg, re.as_ref(), &mut all_results);
-
-    if all_results.is_empty() {
-        if cfg.is_tty {
-            println!("\x1b[1;31mNo matches found for '{word}'\x1b[0m");
-        }
-
-        if !cfg.use_regex && !cfg.disable_spell {
-            if spell_checker.is_none() {
-                *spell_checker = SpellChecker::new().ok();
-            }
-            if let Some(sp) = spell_checker.as_ref() {
-                let suggestions = sp.suggest(word);
-                let mut valid_sugs = Vec::new();
-
-                for sug in suggestions.into_iter().take(15) {
-                    let before = all_results.len();
-                    lookup_into(&sug, dicts, cfg, None, &mut all_results);
-                    if all_results.len() > before {
-                        valid_sugs.push(sug);
-                    }
-                }
-
-                if !valid_sugs.is_empty() && cfg.is_tty {
-                    valid_sugs.sort_unstable_by_key(|a| a.to_lowercase());
-                    valid_sugs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-                    println!("\x1b[1;33mDid you mean: {}\x1b[0m", valid_sugs.join(", "));
+        if let Some(checker) = spell_checker.as_ref() {
+            for suggestion in checker.suggest(word).into_iter().take(15) {
+                let before = results.len();
+                lookup_into(&suggestion, dicts, cfg, None, &mut results);
+                if results.len() > before {
+                    suggestions.push(suggestion);
                 }
             }
         }
     }
 
-    Some(all_results)
+    let all_same = rank_and_dedup(&mut results, word);
+    Ok(SearchOutcome {
+        results,
+        all_same,
+        miss_suggestions: missed.then_some(suggestions),
+    })
 }
 
 fn lookup_into(
@@ -93,7 +85,7 @@ struct SearchSortItem {
     result: SearchResult,
 }
 
-pub fn rank_and_dedup(results: &mut Vec<SearchResult>, word: &str) -> bool {
+fn rank_and_dedup(results: &mut Vec<SearchResult>, word: &str) -> bool {
     if results.is_empty() {
         return false;
     }

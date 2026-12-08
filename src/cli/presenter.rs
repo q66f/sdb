@@ -27,6 +27,15 @@ pub fn print_candidates(results: &[SearchResult], dicts: &[Dictionary]) {
     let _ = write_candidates(&mut out, results, dicts);
 }
 
+pub(super) fn print_search_miss(word: &str, mut suggestions: Vec<String>) {
+    println!("\x1b[1;31mNo matches found for '{word}'\x1b[0m");
+    if !suggestions.is_empty() {
+        suggestions.sort_unstable_by_key(|a| a.to_lowercase());
+        suggestions.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        println!("\x1b[1;33mDid you mean: {}\x1b[0m", suggestions.join(", "));
+    }
+}
+
 fn parse_selection(input: &str, max: usize) -> Vec<usize> {
     if max == 0 {
         return Vec::new();

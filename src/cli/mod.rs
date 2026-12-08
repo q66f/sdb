@@ -7,10 +7,10 @@ use std::process::ExitCode;
 
 use discovery::discover_dictionaries;
 use input::QueryInput;
-use presenter::{display_results, print_candidates, resolve_selection};
+use presenter::{display_results, print_candidates, print_search_miss, resolve_selection};
 use sdb::config::ConfigData;
 use sdb::spell::SpellChecker;
-use search::{rank_and_dedup, search_word};
+use search::{SearchOutcome, search_word};
 
 pub fn run() -> ExitCode {
     let cfg = ConfigData::parse_args();
@@ -29,9 +29,21 @@ pub fn run() -> ExitCode {
     let mut state = SessionState::default();
 
     while let Some(w) = input.next_query() {
-        let mut results = match search_word(&w, &dicts, &cfg, &mut spell_checker) {
-            Some(res) => res,
-            None => {
+        let (results, all_same) = match search_word(&w, &dicts, &cfg, &mut spell_checker) {
+            Ok(SearchOutcome {
+                results,
+                all_same,
+                miss_suggestions,
+            }) => {
+                if cfg.is_tty
+                    && let Some(suggestions) = miss_suggestions
+                {
+                    print_search_miss(&w, suggestions);
+                }
+                (results, all_same)
+            }
+            Err(err) => {
+                eprintln!("Invalid regex: {err}");
                 state.record_error();
                 continue;
             }
@@ -42,7 +54,6 @@ pub fn run() -> ExitCode {
         }
 
         state.record_match();
-        let all_same = rank_and_dedup(&mut results, &w);
 
         if all_same || results.len() < 2 || !is_interactive {
             display_results(results.iter(), &dicts, &cfg);
