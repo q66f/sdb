@@ -201,10 +201,13 @@ impl Index {
         })
     }
 
-    fn entries_from(&self, n: u32) -> impl Iterator<Item = IndexEntry<'_>> {
-        let page = (n / ENTR_PER_PAGE) as usize;
-        let offset = self.page_offsets.get(page).copied().unwrap_or(0) as usize;
-        self.entries_at(offset).skip((n % ENTR_PER_PAGE) as usize)
+    fn entry_by_number(&self, n: u32) -> Option<IndexEntry<'_>> {
+        if n >= self.word_count {
+            return None;
+        }
+        let offset = *self.page_offsets.get((n / ENTR_PER_PAGE) as usize)?;
+        self.entries_at(offset as usize)
+            .nth((n % ENTR_PER_PAGE) as usize)
     }
 
     fn read_data_ptr(&self, ptr: usize) -> (u64, u32) {
@@ -253,13 +256,12 @@ impl Index {
         }
     }
 
-    fn syn_offset(&self, ptr: usize) -> u32 {
+    fn synonym_target(&self, ptr: usize) -> Option<u32> {
         self.mapping
             .as_deref()
             .and_then(|m| m.get(ptr..ptr + 4))
             .and_then(|b| b.try_into().ok())
             .map(u32::from_be_bytes)
-            .unwrap_or(0)
     }
 
     fn cache_dir_oft_path(&self, idx_path: &Path) -> PathBuf {
@@ -290,8 +292,10 @@ impl Dictionary {
         if self.syn.word_count > 0 {
             self.syn
                 .for_each_match(target, re, cfg.strict_case, |entry| {
-                    let headword = self.syn.syn_offset(entry.ptr);
-                    if let Some(headword) = self.idx.entries_from(headword).next() {
+                    let Some(number) = self.syn.synonym_target(entry.ptr) else {
+                        return;
+                    };
+                    if let Some(headword) = self.idx.entry_by_number(number) {
                         results.push(self.idx.search_result(entry.word, headword, dict_idx));
                     }
                 });
@@ -333,5 +337,20 @@ mod tests {
             offsets.push(index.read_data_ptr(entry.ptr).0);
         });
         assert_eq!(offsets, (0..u64::from(count)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn synonym_lookup_ignores_truncated_and_out_of_range_targets() {
+        let dict = Dictionary {
+            idx: mock_index(b"headword\0\0\0\0\0\0\0\0\x01", 1, 8),
+            syn: mock_index(b"invalid\0\0\0\0\x20valid\0\0\0\0\0ztruncated\0", 3, 4),
+            ..Dictionary::default()
+        };
+        let cfg = ConfigData::default();
+        assert!(dict.lookup("invalid", None, 0, &cfg).is_empty());
+        assert!(dict.lookup("ztruncated", None, 0, &cfg).is_empty());
+        let valid = dict.lookup("valid", None, 0, &cfg);
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].real_word, "headword");
     }
 }
