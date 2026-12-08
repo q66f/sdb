@@ -1,5 +1,6 @@
 use regex::bytes::RegexBuilder;
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use sdb::config::ConfigData;
 use sdb::spell::SpellChecker;
@@ -112,8 +113,10 @@ fn rank_and_dedup(results: &mut Vec<SearchResult>, word: &str) -> bool {
         .collect();
 
     items.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    items.dedup_by(|a, b| {
-        a.result.dict_idx == b.result.dict_idx && a.result.offset == b.result.offset
+    let mut seen = HashSet::new();
+    items.retain(|item| {
+        let result = &item.result;
+        seen.insert((result.dict_idx, result.offset, result.size))
     });
 
     let all_same = items.iter().all(|item| item.key.is_norm_match.0);
@@ -204,27 +207,44 @@ mod tests {
     }
 
     #[test]
-    fn test_rank_and_dedup_duplicate_removal() {
+    fn dedup_keeps_distinct_ranges_at_the_same_offset() {
+        let first = SearchResult {
+            dict_idx: 0,
+            matched_word: "alpha".into(),
+            real_word: "alpha".into(),
+            offset: 0,
+            size: 3,
+        };
+        let mut results = vec![first.clone(), SearchResult { size: 6, ..first }];
+        rank_and_dedup(&mut results, "alpha");
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn dedup_keeps_the_best_match_when_another_entry_sorts_between_duplicates() {
+        let headword = SearchResult {
+            dict_idx: 0,
+            matched_word: "apple".to_string(),
+            real_word: "apple".to_string(),
+            offset: 50,
+            size: 10,
+        };
         let mut results = vec![
             SearchResult {
-                dict_idx: 0,
-                matched_word: "apple".to_string(),
-                real_word: "apple".to_string(),
-                offset: 50,
-                size: 10,
+                matched_word: "fruit".to_string(),
+                ..headword.clone()
             },
             SearchResult {
-                dict_idx: 0,
-                matched_word: "apple".to_string(),
-                real_word: "apple".to_string(),
-                offset: 50,
-                size: 10,
+                dict_idx: 1,
+                ..headword.clone()
             },
+            headword,
         ];
 
-        let all_same = rank_and_dedup(&mut results, "apple");
-
-        assert!(all_same);
-        assert_eq!(results.len(), 1);
+        assert!(rank_and_dedup(&mut results, "apple"));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].matched_word, "apple");
+        assert_eq!(results[0].dict_idx, 0);
+        assert_eq!(results[1].dict_idx, 1);
     }
 }
