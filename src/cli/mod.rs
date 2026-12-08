@@ -1,6 +1,6 @@
-pub mod discovery;
-pub mod presenter;
-pub mod search;
+mod discovery;
+mod presenter;
+mod search;
 
 use std::env;
 use std::io::stdin;
@@ -27,12 +27,12 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut input = InputHandler::new(&cfg);
-    let mut query_source = QuerySource::new(&cfg.patterns);
+    let is_interactive = cfg.is_tty && cfg.is_stdin_tty;
+    let mut input = QueryInput::new(&cfg.patterns, is_interactive);
     let mut spell_checker: Option<SpellChecker> = None;
     let mut state = SessionState::default();
 
-    while let Some(w) = query_source.next_query(&mut input) {
+    while let Some(w) = input.next_query() {
         let mut results = match search_word(&w, &dicts, &cfg, &mut spell_checker) {
             Some(res) => res,
             None => {
@@ -48,7 +48,7 @@ pub fn run() -> ExitCode {
         state.record_match();
         let all_same = rank_and_dedup(&mut results, &w);
 
-        if all_same || results.len() < 2 || !input.is_interactive {
+        if all_same || results.len() < 2 || !is_interactive {
             display_results(results.iter(), &dicts, &cfg);
         } else {
             print_candidates(&results, &dicts);
@@ -56,8 +56,7 @@ pub fn run() -> ExitCode {
             match resolve_selection(&results, &dicts, &cfg, choice.trim()) {
                 SelectionAction::Selected | SelectionAction::Skipped => {}
                 SelectionAction::FollowUp(next) => {
-                    input.record_history(&next);
-                    query_source.queue_query(next);
+                    input.queue_query(next);
                 }
             }
         }
@@ -66,64 +65,51 @@ pub fn run() -> ExitCode {
     state.exit_code()
 }
 
-struct QuerySource<'a> {
-    args_iter: std::slice::Iter<'a, String>,
-    has_cli_patterns: bool,
+struct QueryInput<'a> {
+    patterns: std::slice::Iter<'a, String>,
+    read_stdin: bool,
     pending: Option<String>,
+    editor: Option<Editor<(), DefaultHistory>>,
+    hist_file: PathBuf,
 }
 
-impl<'a> QuerySource<'a> {
-    fn new(patterns: &'a [String]) -> Self {
+impl<'a> QueryInput<'a> {
+    fn new(patterns: &'a [String], interactive: bool) -> Self {
+        let hist_file = resolve_hist_file();
         Self {
-            args_iter: patterns.iter(),
-            has_cli_patterns: !patterns.is_empty(),
+            patterns: patterns.iter(),
+            read_stdin: patterns.is_empty(),
             pending: None,
+            editor: if interactive {
+                init_editor(&hist_file)
+            } else {
+                None
+            },
+            hist_file,
         }
     }
 
     fn queue_query(&mut self, word: String) {
+        self.record_history(&word);
         self.pending = Some(word);
     }
 
-    fn next_query(&mut self, input: &mut InputHandler) -> Option<String> {
+    fn next_query(&mut self) -> Option<String> {
         if let Some(query) = self.pending.take() {
             return Some(query);
         }
 
-        if let Some(p) = self.args_iter.next() {
-            let trimmed = p.trim();
-            input.record_history(trimmed);
-            return Some(trimmed.to_string());
+        if let Some(pattern) = self.patterns.next() {
+            let query = pattern.trim();
+            self.record_history(query);
+            return Some(query.to_string());
         }
 
-        if self.has_cli_patterns {
-            return None;
+        if self.read_stdin {
+            return self.read_query();
         }
 
-        input.read_query()
-    }
-}
-
-struct InputHandler {
-    editor: Option<Editor<(), DefaultHistory>>,
-    hist_file: PathBuf,
-    pub is_interactive: bool,
-}
-
-impl InputHandler {
-    fn new(cfg: &ConfigData) -> Self {
-        let hist_file = resolve_hist_file();
-        let is_interactive = cfg.is_stdin_tty && cfg.is_tty;
-        let editor = if is_interactive {
-            init_editor(&hist_file)
-        } else {
-            None
-        };
-        Self {
-            editor,
-            hist_file,
-            is_interactive,
-        }
+        None
     }
 
     fn read_query(&mut self) -> Option<String> {
@@ -139,7 +125,7 @@ impl InputHandler {
                         return Some(trimmed.to_string());
                     }
                     Err(ReadlineError::Interrupted) => continue,
-                    Err(ReadlineError::Eof) | Err(_) => return None,
+                    Err(_) => return None,
                 }
             }
         } else {
@@ -179,7 +165,7 @@ impl InputHandler {
     }
 }
 
-impl Drop for InputHandler {
+impl Drop for QueryInput<'_> {
     fn drop(&mut self) {
         if let Some(editor) = self.editor.as_mut() {
             let _ = std::fs::create_dir_all(self.hist_file.parent().unwrap_or(Path::new(".")));
