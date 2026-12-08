@@ -153,10 +153,9 @@ impl Index {
         Ok(())
     }
 
-    fn entries(&self) -> impl Iterator<Item = IndexEntry<'_>> {
+    fn entries_at(&self, mut curr: usize) -> impl Iterator<Item = IndexEntry<'_>> {
         let map = self.mapping.as_deref().unwrap_or(&[]);
         let trailer = 1 + usize::from(self.trailer_size);
-        let mut curr = 0;
         std::iter::from_fn(move || {
             if curr >= map.len() {
                 return None;
@@ -173,29 +172,9 @@ impl Index {
     }
 
     fn entries_from(&self, n: u32) -> impl Iterator<Item = IndexEntry<'_>> {
-        let page_idx = (n / ENTR_PER_PAGE) as usize;
-        let remaining = (n % ENTR_PER_PAGE) as usize;
-        let map = self.mapping.as_deref().unwrap_or(&[]);
-        let mut curr = self.page_offsets.get(page_idx).copied().unwrap_or(0) as usize;
-        let trailer = 1 + usize::from(self.trailer_size);
-
-        let mut it = std::iter::from_fn(move || {
-            if curr >= map.len() {
-                return None;
-            }
-            let slice = &map[curr..];
-            let len = memchr(b'\0', slice).unwrap_or(slice.len());
-            let entry = IndexEntry {
-                word: &slice[..len],
-                ptr: curr + len + 1,
-            };
-            curr += len + trailer;
-            Some(entry)
-        });
-        if remaining > 0 {
-            it.nth(remaining - 1);
-        }
-        it
+        let page = (n / ENTR_PER_PAGE) as usize;
+        let offset = self.page_offsets.get(page).copied().unwrap_or(0) as usize;
+        self.entries_at(offset).skip((n % ENTR_PER_PAGE) as usize)
     }
 
     fn read_data_ptr(&self, ptr: usize) -> (u64, u32) {
@@ -360,7 +339,11 @@ impl Dictionary {
         let mut results = Vec::new();
 
         if let Some(regex) = re {
-            for e in index.entries().filter(|e| regex.is_match(e.word)).take(100) {
+            for e in index
+                .entries_at(0)
+                .filter(|e| regex.is_match(e.word))
+                .take(100)
+            {
                 self.push_entry(&mut results, e, index, is_syn, dict_idx);
             }
         } else {
