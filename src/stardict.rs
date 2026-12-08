@@ -118,14 +118,10 @@ impl Dictionary {
         };
 
         let content = match data {
-            DictData::Dz(dz) => {
-                let mut buf = vec![0; res.size as usize];
-                if dz.read(&mut buf, res.offset) == res.size as usize {
-                    Cow::Owned(buf)
-                } else {
-                    return;
-                }
-            }
+            DictData::Dz(dz) => match dz.read_definition(res.offset, res.size) {
+                Some(bytes) => Cow::Owned(bytes),
+                None => return,
+            },
             DictData::Raw(r) => {
                 let start = res.offset as usize;
                 let end = start + res.size as usize;

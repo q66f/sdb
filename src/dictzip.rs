@@ -9,16 +9,14 @@ use crate::utils::try_mmap_file;
 #[derive(Default, Clone)]
 struct Cache {
     last_used: u64,
-    chunk_idx: u32,
+    chunk_idx: Option<u32>,
     data: Vec<u8>,
-    d_len: usize,
-    valid: bool,
 }
 
 pub struct Dictzip {
     file_map: Mmap,
     chunk_length: u32,
-    chunk_count: u32,
+    uncompressed_size: u32,
     chunk_offsets: Vec<usize>,
     cache: [Cache; 4],
     access_counter: u64,
@@ -61,11 +59,15 @@ impl Dictzip {
             chunk_offsets.push(pos);
         }
 
-        let chunk_count = chunk_sizes.len() as u32;
+        let uncompressed_size = u32::from_le_bytes(*map.last_chunk::<4>().unwrap());
+        ensure!(
+            u64::from(uncompressed_size) <= u64::from(chunk_length) * chunk_sizes.len() as u64,
+            "Invalid dictzip uncompressed size"
+        );
         Ok(Self {
             file_map: map,
             chunk_length,
-            chunk_count,
+            uncompressed_size,
             chunk_offsets,
             cache: Default::default(),
             access_counter: 0,
@@ -73,57 +75,76 @@ impl Dictzip {
         })
     }
 
+    pub(crate) fn read_definition(&mut self, offset: u64, size: u32) -> Option<Vec<u8>> {
+        if offset.checked_add(u64::from(size))? > u64::from(self.uncompressed_size) {
+            return None;
+        }
+
+        let size = size as usize;
+        let mut bytes = vec![0; size];
+        (self.read(&mut bytes, offset) == size).then_some(bytes)
+    }
+
     pub fn read(&mut self, mut buf: &mut [u8], mut seek: u64) -> usize {
+        let remaining = u64::from(self.uncompressed_size).saturating_sub(seek) as usize;
+        let length = buf.len().min(remaining);
+        buf = &mut buf[..length];
         let mut read = 0;
         while !buf.is_empty() {
-            let idx = (seek / self.chunk_length as u64) as u32;
+            let idx = (seek / u64::from(self.chunk_length)) as u32;
             let off = (seek % self.chunk_length as u64) as usize;
-            if idx >= self.chunk_count {
+            let Some(&[start, end]) = self
+                .chunk_offsets
+                .get(idx as usize..)
+                .and_then(<[usize]>::first_chunk::<2>)
+            else {
                 break;
-            }
+            };
 
-            let (data, d_len) = if let Some(i) = self
-                .cache
-                .iter()
-                .position(|c| c.valid && c.chunk_idx == idx)
-            {
+            let data = if let Some(i) = self.cache.iter().position(|c| c.chunk_idx == Some(idx)) {
                 self.access_counter += 1;
                 self.cache[i].last_used = self.access_counter;
-                (&self.cache[i].data, self.cache[i].d_len)
+                &self.cache[i].data
             } else {
                 let lru = self
                     .cache
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, c)| if c.valid { c.last_used } else { 0 })
+                    .min_by_key(|(_, c)| c.chunk_idx.map_or(0, |_| c.last_used))
                     .map(|(i, _)| i)
                     .unwrap();
                 self.z_stream.reset(false);
                 let entry = &mut self.cache[lru];
-                entry.data.resize(self.chunk_length as usize, 0);
+                entry.chunk_idx = None;
+                let remaining = self.uncompressed_size - idx * self.chunk_length;
+                let expected = remaining.min(self.chunk_length) as usize;
+                // Detect oversized output instead of accepting a full buffer as success.
+                entry.data.resize(expected + 1, 0);
 
-                let range = self.chunk_offsets[idx as usize]
-                    ..self
-                        .chunk_offsets
-                        .get(idx as usize + 1)
-                        .copied()
-                        .unwrap_or(self.file_map.len());
+                if self
+                    .z_stream
+                    .decompress(
+                        &self.file_map[start..end],
+                        &mut entry.data,
+                        FlushDecompress::Sync,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
 
-                let _ = self.z_stream.decompress(
-                    self.file_map.get(range).unwrap_or(&[]),
-                    &mut entry.data,
-                    FlushDecompress::Sync,
-                );
-
-                entry.d_len = self.z_stream.total_out() as usize;
-                entry.valid = true;
-                entry.chunk_idx = idx;
+                let decoded = self.z_stream.total_out() as usize;
+                if decoded != expected || self.z_stream.total_in() != (end - start) as u64 {
+                    break;
+                }
+                entry.data.truncate(decoded);
+                entry.chunk_idx = Some(idx);
                 self.access_counter += 1;
                 entry.last_used = self.access_counter;
-                (&entry.data, entry.d_len)
+                &entry.data
             };
 
-            let copy = buf.len().min(d_len.saturating_sub(off));
+            let copy = buf.len().min(data.len().saturating_sub(off));
             if copy == 0 {
                 break;
             }
@@ -168,6 +189,25 @@ fn chunk_table(mut extra: &[u8]) -> Result<(u32, &[[u8; 2]])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_decompressed_chunk_is_not_returned_or_cached() {
+        // Raw DEFLATE for "abcdefgh", ending at a full-flush boundary.
+        let chunk = b"\x4a\x4c\x4a\x4e\x49\x4d\x4b\xcf\x00\x00\x00\x00\xff\xff";
+        let mut map = memmap2::MmapMut::map_anon(chunk.len()).unwrap();
+        map.copy_from_slice(chunk);
+        let mut dict = Dictzip {
+            file_map: map.make_read_only().unwrap(),
+            chunk_length: 4,
+            uncompressed_size: 4,
+            chunk_offsets: vec![0, chunk.len()],
+            cache: Default::default(),
+            access_counter: 0,
+            z_stream: Decompress::new(false),
+        };
+        assert_eq!(dict.read(&mut [0; 4], 0), 0);
+        assert!(dict.cache.iter().all(|entry| entry.chunk_idx.is_none()));
+    }
 
     #[test]
     fn dictzip_rejects_invalid_random_access_tables() {
