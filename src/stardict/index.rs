@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use super::{Dictionary, SearchResult};
+use super::{Dictionary, REGEX_MATCH_LIMIT, SearchResult};
 use crate::config::ConfigData;
 use crate::utils::{compare, try_mmap_file};
 
@@ -194,46 +194,46 @@ impl Index {
         result
     }
 
-    fn for_each_match(
+    fn collect_matches<T>(
         &self,
         target: &str,
         re: Option<&Regex>,
         strict_case: bool,
-        mut visit: impl FnMut(IndexEntry<'_>),
-    ) {
+        results: &mut Vec<T>,
+        mut resolve: impl FnMut(IndexEntry<'_>) -> Option<T>,
+    ) -> bool {
         if let Some(regex) = re {
-            for e in self
+            let mut matches = self
                 .entries_at(0)
                 .filter(|e| regex.is_match(e.word))
-                .take(100)
-            {
-                visit(e);
-            }
-        } else {
-            let tb = target.as_bytes();
-            // StarDict sorts case-insensitively, even when a lookup requires exact case.
-            // Start before the first equal page header because matches can span pages.
-            let page = self.page_offsets.as_slice().partition_point(|&off| {
-                let w = self
-                    .mapping
-                    .as_deref()
-                    .and_then(|m| m.get(off as usize..))
-                    .unwrap_or(&[]);
-                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], false) == Ordering::Greater
-            });
+                .filter_map(resolve);
+            results.extend(matches.by_ref().take(REGEX_MATCH_LIMIT));
+            return matches.next().is_some();
+        }
+        let tb = target.as_bytes();
+        // StarDict sorts case-insensitively, even when a lookup requires exact case.
+        // Start before the first equal page header because matches can span pages.
+        let page = self.page_offsets.as_slice().partition_point(|&off| {
+            let w = self
+                .mapping
+                .as_deref()
+                .and_then(|m| m.get(off as usize..))
+                .unwrap_or(&[]);
+            compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], false) == Ordering::Greater
+        });
 
-            let Some(&offset) = self.page_offsets.as_slice().get(page.saturating_sub(1)) else {
-                return;
-            };
+        let Some(&offset) = self.page_offsets.as_slice().get(page.saturating_sub(1)) else {
+            return false;
+        };
 
-            for e in self.entries_at(offset as usize) {
-                match compare(tb, e.word, false) {
-                    Ordering::Equal if !strict_case || tb == e.word => visit(e),
-                    Ordering::Less => break,
-                    _ => {}
-                }
+        for e in self.entries_at(offset as usize) {
+            match compare(tb, e.word, false) {
+                Ordering::Equal if !strict_case || tb == e.word => results.extend(resolve(e)),
+                Ordering::Less => break,
+                _ => {}
             }
         }
+        false
     }
 
     fn entries_at(&self, mut offset: usize) -> impl Iterator<Item = IndexEntry<'_>> {
@@ -347,24 +347,32 @@ impl Dictionary {
         dict_idx: usize,
         cfg: &ConfigData,
     ) -> Vec<SearchResult> {
-        let mut results = Vec::new();
-        self.idx
-            .for_each_match(target, re, cfg.strict_case, |entry| {
-                results.push(self.idx.search_result(entry.word, entry, dict_idx));
-            });
+        self.lookup_with_truncation(target, re, dict_idx, cfg).0
+    }
 
-        if self.syn.word_count > 0 {
-            self.syn
-                .for_each_match(target, re, cfg.strict_case, |entry| {
-                    let Some(number) = self.syn.synonym_target(entry.ptr) else {
-                        return;
-                    };
-                    if let Some(headword) = self.idx.entry_by_number(number) {
-                        results.push(self.idx.search_result(entry.word, headword, dict_idx));
-                    }
+    pub fn lookup_with_truncation(
+        &self,
+        target: &str,
+        re: Option<&Regex>,
+        dict_idx: usize,
+        cfg: &ConfigData,
+    ) -> (Vec<SearchResult>, bool) {
+        let mut results = Vec::new();
+        let mut truncated =
+            self.idx
+                .collect_matches(target, re, cfg.strict_case, &mut results, |entry| {
+                    Some(self.idx.search_result(entry.word, entry, dict_idx))
                 });
+        if self.syn.word_count > 0 {
+            truncated |=
+                self.syn
+                    .collect_matches(target, re, cfg.strict_case, &mut results, |entry| {
+                        let number = self.syn.synonym_target(entry.ptr)?;
+                        let headword = self.idx.entry_by_number(number)?;
+                        Some(self.idx.search_result(entry.word, headword, dict_idx))
+                    });
         }
-        results
+        (results, truncated)
     }
 }
 
@@ -397,8 +405,8 @@ mod tests {
 
         let index = mock_index(&data, count, 8);
         let mut offsets = Vec::new();
-        index.for_each_match("same", None, false, |entry| {
-            offsets.push(index.read_data_ptr(entry.ptr).0);
+        index.collect_matches("same", None, false, &mut offsets, |entry| {
+            Some(index.read_data_ptr(entry.ptr).0)
         });
         assert_eq!(offsets, (0..u64::from(count)).collect::<Vec<_>>());
     }
@@ -413,8 +421,31 @@ mod tests {
 
         let index = mock_index(&data, 4, 8);
         let mut matches = Vec::new();
-        index.for_each_match("Bee", None, true, |entry| matches.push(entry.word.to_vec()));
+        index.collect_matches("Bee", None, true, &mut matches, |entry| {
+            Some(entry.word.to_vec())
+        });
         assert_eq!(matches, [b"Bee"]);
+    }
+
+    #[test]
+    fn invalid_synonyms_do_not_use_the_regex_limit() {
+        let mut synonyms = Vec::new();
+        for n in 0..=REGEX_MATCH_LIMIT {
+            synonyms.extend_from_slice(format!("alias{n:03}\0").as_bytes());
+            let target = u32::from(n < REGEX_MATCH_LIMIT);
+            synonyms.extend_from_slice(&target.to_be_bytes());
+        }
+        let dict = Dictionary {
+            idx: mock_index(b"head\0\0\0\0\0\0\0\0\x01", 1, 8),
+            syn: mock_index(&synonyms, REGEX_MATCH_LIMIT as u32 + 1, 4),
+            ..Dictionary::default()
+        };
+        let regex = Regex::new("^alias").unwrap();
+        let (results, truncated) =
+            dict.lookup_with_truncation("", Some(&regex), 0, &ConfigData::default());
+        assert!(!truncated);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].real_word, "head");
     }
 
     #[test]

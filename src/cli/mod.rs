@@ -10,6 +10,7 @@ use input::QueryInput;
 use presenter::{display_results, print_candidates, print_search_miss, resolve_selection};
 use sdb::config::ConfigData;
 use sdb::spell::SpellChecker;
+use sdb::stardict::REGEX_MATCH_LIMIT;
 use search::{SearchOutcome, search_word};
 
 pub fn run() -> ExitCode {
@@ -34,7 +35,11 @@ pub fn run() -> ExitCode {
                 results,
                 all_same,
                 miss_suggestions,
+                truncated,
             }) => {
+                if truncated {
+                    eprintln!("Regex results truncated to {REGEX_MATCH_LIMIT} matches per index.");
+                }
                 if cfg.is_tty
                     && let Some(suggestions) = miss_suggestions
                 {

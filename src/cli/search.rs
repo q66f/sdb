@@ -11,6 +11,7 @@ pub(super) struct SearchOutcome {
     pub results: Vec<SearchResult>,
     pub all_same: bool,
     pub miss_suggestions: Option<Vec<String>>,
+    pub truncated: bool,
 }
 
 pub(super) fn search_word(
@@ -29,7 +30,7 @@ pub(super) fn search_word(
         .transpose()?;
 
     let mut results = Vec::new();
-    lookup_into(word, dicts, cfg, re.as_ref(), &mut results);
+    let truncated = lookup_into(word, dicts, cfg, re.as_ref(), &mut results);
     let missed = results.is_empty();
     let mut suggestions = Vec::new();
 
@@ -53,6 +54,7 @@ pub(super) fn search_word(
         results,
         all_same,
         miss_suggestions: missed.then_some(suggestions),
+        truncated,
     })
 }
 
@@ -62,12 +64,16 @@ fn lookup_into(
     cfg: &ConfigData,
     re: Option<&regex::bytes::Regex>,
     results: &mut Vec<SearchResult>,
-) {
+) -> bool {
+    let mut truncated = false;
     for target in build_search_targets(word, cfg) {
         for (idx, dict) in dicts.iter().enumerate() {
-            results.extend(dict.lookup(&target, re, idx, cfg));
+            let (matches, index_truncated) = dict.lookup_with_truncation(&target, re, idx, cfg);
+            results.extend(matches);
+            truncated |= index_truncated;
         }
     }
+    truncated
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]

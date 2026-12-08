@@ -15,6 +15,8 @@ use crate::utils::try_mmap_file;
 mod index;
 pub use index::Index;
 
+pub const REGEX_MATCH_LIMIT: usize = 100;
+
 #[derive(Clone)]
 pub struct SearchResult {
     pub dict_idx: usize,
