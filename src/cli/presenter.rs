@@ -6,13 +6,7 @@ use sdb::config::ConfigData;
 use sdb::stardict::{Dictionary, SearchResult};
 use sdb::utils::split_shell_words;
 
-pub enum SelectionAction {
-    Selected,
-    FollowUp(String),
-    Skipped,
-}
-
-pub fn write_candidates(
+fn write_candidates(
     out: &mut dyn Write,
     results: &[SearchResult],
     dicts: &[Dictionary],
@@ -33,7 +27,7 @@ pub fn print_candidates(results: &[SearchResult], dicts: &[Dictionary]) {
     let _ = write_candidates(&mut out, results, dicts);
 }
 
-pub fn parse_selection(input: &str, max: usize) -> Vec<usize> {
+fn parse_selection(input: &str, max: usize) -> Vec<usize> {
     if max == 0 {
         return Vec::new();
     }
@@ -84,22 +78,20 @@ pub fn resolve_selection(
     results: &[SearchResult],
     dicts: &[Dictionary],
     cfg: &ConfigData,
-    choice: &str,
-) -> SelectionAction {
+    choice: String,
+) -> Option<String> {
     if choice == "*" {
         display_results(results.iter(), dicts, cfg);
-        SelectionAction::Selected
-    } else if choice.is_empty() {
-        SelectionAction::Skipped
-    } else {
-        let sel = parse_selection(choice, results.len());
-        if !sel.is_empty() {
-            display_results(sel.into_iter().map(|i| &results[i]), dicts, cfg);
-            SelectionAction::Selected
-        } else {
-            SelectionAction::FollowUp(choice.to_string())
-        }
+        return None;
     }
+
+    let selected = parse_selection(&choice, results.len());
+    if selected.is_empty() {
+        return Some(choice);
+    }
+
+    display_results(selected.into_iter().map(|i| &results[i]), dicts, cfg);
+    None
 }
 
 pub fn display_results<'a, I>(results: I, dicts: &[Dictionary], cfg: &ConfigData)

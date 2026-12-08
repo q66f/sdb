@@ -83,20 +83,19 @@ impl<'a> QueryInput<'a> {
     }
 
     pub(super) fn read_selection(&mut self) -> Option<String> {
-        if let Some(editor) = self.editor.as_mut() {
-            match editor.readline("Select (1 3, 4-, *) or type new word: ") {
-                Ok(line) => Some(line.trim().to_string()),
-                Err(ReadlineError::Interrupted) => Some(String::new()),
-                Err(ReadlineError::Eof) | Err(_) => None,
-            }
+        let line = if let Some(editor) = self.editor.as_mut() {
+            editor
+                .readline("Select (Enter: 0, 1 3, 4-, *) or type new word: ")
+                .ok()?
         } else {
-            let mut input = String::new();
-            if stdin().read_line(&mut input).unwrap_or(0) == 0 {
-                None
-            } else {
-                Some(input.trim().to_string())
+            let mut line = String::new();
+            if stdin().read_line(&mut line).ok()? == 0 {
+                return None;
             }
-        }
+            line
+        };
+        let choice = line.trim();
+        Some(if choice.is_empty() { "0" } else { choice }.to_string())
     }
 
     fn record_history(&mut self, entry: &str) {

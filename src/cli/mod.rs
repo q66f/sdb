@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use discovery::discover_dictionaries;
 use input::QueryInput;
-use presenter::{SelectionAction, display_results, print_candidates, resolve_selection};
+use presenter::{display_results, print_candidates, resolve_selection};
 use sdb::config::ConfigData;
 use sdb::spell::SpellChecker;
 use search::{rank_and_dedup, search_word};
@@ -48,12 +48,10 @@ pub fn run() -> ExitCode {
             display_results(results.iter(), &dicts, &cfg);
         } else {
             print_candidates(&results, &dicts);
-            let choice = input.read_selection().unwrap_or_default();
-            match resolve_selection(&results, &dicts, &cfg, choice.trim()) {
-                SelectionAction::Selected | SelectionAction::Skipped => {}
-                SelectionAction::FollowUp(next) => {
-                    input.queue_query(next);
-                }
+            if let Some(choice) = input.read_selection()
+                && let Some(next) = resolve_selection(&results, &dicts, &cfg, choice)
+            {
+                input.queue_query(next);
             }
         }
     }
