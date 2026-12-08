@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -43,7 +44,14 @@ pub fn discover_dictionaries(cfg: &ConfigData) -> Vec<Dictionary> {
         }
     }
 
+    let mut visited = HashSet::new();
     while let Some(dir) = dir_stack.pop() {
+        let Ok(canonical) = dir.canonicalize() else {
+            continue;
+        };
+        if !visited.insert(canonical) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
