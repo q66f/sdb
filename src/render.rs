@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
-use std::io::Write;
+use std::io::{self, Write};
 
 const ANSI_BOLD_ON: &str = "\x1b[1m";
 const ANSI_BOLD_OFF: &str = "\x1b[22m";
@@ -509,6 +509,7 @@ struct TerminalRenderer<'a, W: Write + ?Sized> {
     out: &'a mut W,
     is_tty: bool,
     buffer: String,
+    error: Option<io::Error>,
     list_stack: Vec<ListKind>,
     indent: usize,
     newlines: usize,
@@ -524,6 +525,7 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
             out,
             is_tty,
             buffer: String::with_capacity(capacity.min(4096)),
+            error: None,
             list_stack: Vec::new(),
             indent: 0,
             newlines: 2,
@@ -536,7 +538,9 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
 
     fn flush(&mut self) {
         if !self.buffer.is_empty() {
-            let _ = self.out.write_all(self.buffer.as_bytes());
+            if self.error.is_none() {
+                self.error = self.out.write_all(self.buffer.as_bytes()).err();
+            }
             self.buffer.clear();
         }
     }
@@ -704,6 +708,14 @@ impl<'a, W: Write + ?Sized> TerminalRenderer<'a, W> {
 }
 
 pub fn render_html_to<W: Write + ?Sized>(data: &[u8], is_tty: bool, out: &mut W) {
+    let _ = try_render_html_to(data, is_tty, out);
+}
+
+pub(crate) fn try_render_html_to<W: Write + ?Sized>(
+    data: &[u8],
+    is_tty: bool,
+    out: &mut W,
+) -> io::Result<()> {
     let input: Cow<'_, str> = String::from_utf8_lossy(data);
     let mut renderer = TerminalRenderer::new(is_tty, input.len(), out);
     let tokenizer = HtmlTokenizer::new(&input);
@@ -718,6 +730,7 @@ pub fn render_html_to<W: Write + ?Sized>(data: &[u8], is_tty: bool, out: &mut W)
     }
 
     renderer.finish();
+    renderer.error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

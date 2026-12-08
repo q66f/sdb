@@ -88,22 +88,27 @@ pub fn resolve_selection(
     dicts: &[Dictionary],
     cfg: &ConfigData,
     choice: String,
-) -> Option<String> {
+) -> io::Result<(bool, Option<String>)> {
     if choice == "*" {
-        display_results(results.iter(), dicts, cfg);
-        return None;
+        return Ok((display_results(results.iter(), dicts, cfg)?, None));
     }
 
     let selected = parse_selection(&choice, results.len());
     if selected.is_empty() {
-        return Some(choice);
+        return Ok((false, Some(choice)));
     }
 
-    display_results(selected.into_iter().map(|i| &results[i]), dicts, cfg);
-    None
+    Ok((
+        display_results(selected.into_iter().map(|i| &results[i]), dicts, cfg)?,
+        None,
+    ))
 }
 
-pub fn display_results<'a, I>(results: I, dicts: &[Dictionary], cfg: &ConfigData)
+pub fn display_results<'a, I>(
+    results: I,
+    dicts: &[Dictionary],
+    cfg: &ConfigData,
+) -> io::Result<bool>
 where
     I: Iterator<Item = &'a SearchResult>,
 {
@@ -125,20 +130,32 @@ where
         None
     };
 
-    {
+    let output = (|| {
         let mut out: Box<dyn Write> = match pager.as_mut() {
             Some(child) => Box::new(child.stdin.take().unwrap()),
             None => Box::new(stdout().lock()),
         };
+        let mut printed = false;
         for res in results {
-            dicts[res.dict_idx].print(res, cfg, &mut *out);
+            printed |= dicts[res.dict_idx].try_print(res, cfg, &mut *out)?;
         }
-        let _ = out.flush();
-    }
+        out.flush()?;
+        Ok(printed)
+    })();
 
     if let Some(mut child) = pager {
-        let _ = child.wait();
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("Pager failed: {status}")));
+        }
+        if output
+            .as_ref()
+            .is_err_and(|err: &io::Error| err.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return Ok(true);
+        }
     }
+    output
 }
 
 #[cfg(test)]

@@ -53,16 +53,25 @@ pub fn run() -> ExitCode {
             continue;
         }
 
-        state.record_match();
-
-        if all_same || results.len() < 2 || !is_interactive {
-            display_results(results.iter(), &dicts, &cfg);
+        let output = if all_same || results.len() < 2 || !is_interactive {
+            display_results(results.iter(), &dicts, &cfg).map(|printed| (printed, None))
         } else {
             print_candidates(&results, &dicts);
-            if let Some(choice) = input.read_selection()
-                && let Some(next) = resolve_selection(&results, &dicts, &cfg, choice)
-            {
-                input.queue_query(next);
+            let Some(choice) = input.read_selection() else {
+                continue;
+            };
+            resolve_selection(&results, &dicts, &cfg, choice)
+        };
+        match output {
+            Ok((printed, next)) => {
+                state.has_match |= printed;
+                if let Some(next) = next {
+                    input.queue_query(next);
+                }
+            }
+            Err(err) => {
+                eprintln!("Cannot display definition: {err}");
+                state.record_error();
             }
         }
     }
@@ -77,10 +86,6 @@ struct SessionState {
 }
 
 impl SessionState {
-    fn record_match(&mut self) {
-        self.has_match = true;
-    }
-
     fn record_error(&mut self) {
         self.has_error = true;
     }

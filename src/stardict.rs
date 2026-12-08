@@ -4,12 +4,12 @@ use memmap2::Mmap;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::ConfigData;
 use crate::dictzip::Dictzip;
-use crate::render::render_html_to;
+use crate::render::try_render_html_to;
 use crate::utils::try_mmap_file;
 
 mod index;
@@ -109,29 +109,40 @@ impl Dictionary {
         }
     }
 
-    pub fn print(&self, res: &SearchResult, cfg: &ConfigData, out: &mut dyn Write) {
+    pub fn print(&self, res: &SearchResult, cfg: &ConfigData, out: &mut dyn Write) -> bool {
+        self.try_print(res, cfg, out).unwrap_or(false)
+    }
+
+    pub fn try_print(
+        &self,
+        res: &SearchResult,
+        cfg: &ConfigData,
+        out: &mut dyn Write,
+    ) -> io::Result<bool> {
         self.ensure_data();
         let mut src = self.source.borrow_mut();
         let data = match &mut *src {
             DictSource::Ready(d) => d,
-            _ => return,
+            _ => return Ok(false),
         };
 
         let content = match data {
-            DictData::Dz(dz) => match dz.read_definition(res.offset, res.size) {
-                Some(bytes) => Cow::Owned(bytes),
-                None => return,
-            },
-            DictData::Raw(r) => {
-                let start = res.offset as usize;
-                let end = start + res.size as usize;
-                match r.get(start..end) {
-                    Some(slice) => Cow::Borrowed(slice),
-                    None => return,
-                }
-            }
-            DictData::None => return,
+            DictData::Dz(dz) => dz.read_definition(res.offset, res.size).map(Cow::Owned),
+            DictData::Raw(raw) => usize::try_from(res.offset)
+                .ok()
+                .and_then(|start| raw.get(start..))
+                .and_then(|tail| tail.get(..res.size as usize))
+                .map(Cow::Borrowed),
+            DictData::None => None,
         };
+        let Some(content) = content else {
+            return Ok(false);
+        };
+
+        let mut fields = Segments::new(&content, self.sametypesequence.as_bytes()).peekable();
+        if fields.peek().is_none() {
+            return Ok(false);
+        }
 
         let mut writer = BufWriter::with_capacity(8192, out);
 
@@ -142,40 +153,41 @@ impl Dictionary {
         };
 
         if res.matched_word == res.real_word || res.real_word.is_empty() {
-            let _ = writeln!(
+            writeln!(
                 writer,
                 "{cyan}--- {} [{}] ---{reset}",
                 res.matched_word, self.bookname
-            );
+            )?;
         } else {
-            let _ = writeln!(
+            writeln!(
                 writer,
                 "{cyan}--- {} -> {} [{}] ---{reset}",
                 res.matched_word, res.real_word, self.bookname
-            );
+            )?;
         }
 
-        for (typ, seg) in Segments::new(&content, self.sametypesequence.as_bytes()) {
+        for (typ, seg) in fields {
             if typ.is_ascii_lowercase() {
                 if !cfg.disable_html && matches!(typ, b'h' | b'x') {
-                    render_html_to(seg, cfg.is_tty, &mut writer);
+                    try_render_html_to(seg, cfg.is_tty, &mut writer)?;
                 } else {
-                    let _ = writer.write_all(seg);
+                    writer.write_all(seg)?;
                     if !seg.ends_with(b"\n") {
-                        let _ = writer.write_all(b"\n");
+                        writer.write_all(b"\n")?;
                     }
                 }
             } else {
-                let _ = writeln!(
+                writeln!(
                     writer,
                     "[binary format: '{}', {} bytes]",
                     typ as char,
                     seg.len()
-                );
+                )?;
             }
         }
-        let _ = writeln!(writer);
-        let _ = writer.flush();
+        writeln!(writer)?;
+        writer.flush()?;
+        Ok(true)
     }
 }
 
