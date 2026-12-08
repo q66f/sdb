@@ -153,6 +153,45 @@ impl Index {
         Ok(())
     }
 
+    fn for_each_match(
+        &self,
+        target: &str,
+        re: Option<&Regex>,
+        strict_case: bool,
+        mut visit: impl FnMut(IndexEntry<'_>),
+    ) {
+        if let Some(regex) = re {
+            for e in self
+                .entries_at(0)
+                .filter(|e| regex.is_match(e.word))
+                .take(100)
+            {
+                visit(e);
+            }
+        } else {
+            let tb = target.as_bytes();
+            let it = self.page_offsets.partition_point(|&off| {
+                let w = self
+                    .mapping
+                    .as_deref()
+                    .and_then(|m| m.get(off as usize..))
+                    .unwrap_or(&[]);
+                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], strict_case) != Ordering::Less
+            });
+
+            let start_idx = (it.saturating_sub(1) * ENTR_PER_PAGE as usize) as u32;
+
+            for e in self.entries_from(start_idx) {
+                let ord = compare(tb, e.word, strict_case);
+                if ord == Ordering::Equal {
+                    visit(e);
+                } else if ord == Ordering::Less && e.word.cmp(tb) == Ordering::Greater {
+                    break;
+                }
+            }
+        }
+    }
+
     fn entries_at(&self, mut curr: usize) -> impl Iterator<Item = IndexEntry<'_>> {
         let map = self.mapping.as_deref().unwrap_or(&[]);
         let trailer = 1 + usize::from(self.trailer_size);
@@ -207,13 +246,28 @@ impl Index {
         }
     }
 
-    fn syn_offset(&self, ptr: usize) -> u64 {
+    fn search_result(
+        &self,
+        matched: &[u8],
+        entry: IndexEntry<'_>,
+        dict_idx: usize,
+    ) -> SearchResult {
+        let (offset, size) = self.read_data_ptr(entry.ptr);
+        SearchResult {
+            dict_idx,
+            matched_word: String::from_utf8_lossy(matched).into_owned(),
+            real_word: String::from_utf8_lossy(entry.word).into_owned(),
+            offset,
+            size,
+        }
+    }
+
+    fn syn_offset(&self, ptr: usize) -> u32 {
         self.mapping
             .as_deref()
             .and_then(|m| m.get(ptr..ptr + 4))
             .and_then(|b| b.try_into().ok())
             .map(u32::from_be_bytes)
-            .map(u64::from)
             .unwrap_or(0)
     }
 
@@ -320,85 +374,23 @@ impl Dictionary {
         dict_idx: usize,
         cfg: &ConfigData,
     ) -> Vec<SearchResult> {
-        let mut res = self.search_in_index(target, re, false, dict_idx, cfg);
-        if self.syn.word_count > 0 {
-            res.extend(self.search_in_index(target, re, true, dict_idx, cfg));
-        }
-        res
-    }
-
-    fn search_in_index(
-        &self,
-        target: &str,
-        re: Option<&Regex>,
-        is_syn: bool,
-        dict_idx: usize,
-        cfg: &ConfigData,
-    ) -> Vec<SearchResult> {
-        let index = if is_syn { &self.syn } else { &self.idx };
         let mut results = Vec::new();
-
-        if let Some(regex) = re {
-            for e in index
-                .entries_at(0)
-                .filter(|e| regex.is_match(e.word))
-                .take(100)
-            {
-                self.push_entry(&mut results, e, index, is_syn, dict_idx);
-            }
-        } else {
-            let tb = target.as_bytes();
-            let it = index.page_offsets.partition_point(|&off| {
-                let w = index
-                    .mapping
-                    .as_deref()
-                    .and_then(|m| m.get(off as usize..))
-                    .unwrap_or(&[]);
-                compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], cfg.strict_case) != Ordering::Less
+        self.idx
+            .for_each_match(target, re, cfg.strict_case, |entry| {
+                results.push(self.idx.search_result(entry.word, entry, dict_idx));
             });
 
-            let start_idx = (it.saturating_sub(1) * ENTR_PER_PAGE as usize) as u32;
-
-            for e in index.entries_from(start_idx) {
-                let ord = compare(tb, e.word, cfg.strict_case);
-                if ord == Ordering::Equal {
-                    self.push_entry(&mut results, e, index, is_syn, dict_idx);
-                } else if ord == Ordering::Less && e.word.cmp(tb) == Ordering::Greater {
-                    break;
-                }
-            }
+        if self.syn.word_count > 0 {
+            self.syn
+                .for_each_match(target, re, cfg.strict_case, |entry| {
+                    let headword = self.syn.syn_offset(entry.ptr);
+                    if let Some(headword) = self.idx.entries_from(headword).next() {
+                        results.push(self.idx.search_result(entry.word, headword, dict_idx));
+                    }
+                });
         }
         results
     }
-
-    fn push_entry(
-        &self,
-        results: &mut Vec<SearchResult>,
-        e: IndexEntry,
-        index: &Index,
-        is_syn: bool,
-        dict_idx: usize,
-    ) {
-        let (matched, real_idx) = if is_syn {
-            let off = index.syn_offset(e.ptr) as u32;
-            let real = self.idx.entries_from(off).next();
-            (e.word, real)
-        } else {
-            (e.word, Some(e))
-        };
-
-        if let Some(re) = real_idx {
-            let (o, s) = self.idx.read_data_ptr(re.ptr);
-            results.push(SearchResult {
-                dict_idx,
-                matched_word: String::from_utf8_lossy(matched).into_owned(),
-                real_word: String::from_utf8_lossy(re.word).into_owned(),
-                offset: o,
-                size: s,
-            });
-        }
-    }
-
     pub fn print(&self, res: &SearchResult, cfg: &ConfigData, out: &mut dyn Write) {
         self.ensure_data();
         let mut src = self.source.borrow_mut();
