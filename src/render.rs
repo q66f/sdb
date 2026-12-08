@@ -315,7 +315,6 @@ enum Token<'a> {
 struct HtmlTokenizer<'a> {
     input: &'a str,
     pos: usize,
-    skip_depth: usize,
     skip_tag: &'static str,
 }
 
@@ -324,7 +323,6 @@ impl<'a> HtmlTokenizer<'a> {
         Self {
             input,
             pos: 0,
-            skip_depth: 0,
             skip_tag: "",
         }
     }
@@ -346,17 +344,20 @@ impl<'a> HtmlTokenizer<'a> {
     }
 
     fn consume_tag(&mut self, rem: &'a str) -> Option<Token<'a>> {
-        if !rem.starts_with('<') {
+        let body = rem.strip_prefix('<')?;
+        let name = body.strip_prefix('/').unwrap_or(body);
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '!' | '?')) {
             return None;
         }
 
         let mut in_quote = None;
         let mut tag_len = None;
 
-        for (idx, b) in rem.bytes().enumerate() {
+        for (idx, b) in rem.bytes().enumerate().skip(1) {
             match (b, in_quote) {
                 (b'"' | b'\'', None) => in_quote = Some(b),
                 (b, Some(q)) if b == q => in_quote = None,
+                (b'<', None) => return None,
                 (b'>', None) => {
                     tag_len = Some(idx);
                     break;
@@ -365,13 +366,7 @@ impl<'a> HtmlTokenizer<'a> {
             }
         }
 
-        let end = match tag_len {
-            Some(len) => len,
-            None => {
-                self.pos = self.input.len();
-                return Some(Token::Text(rem));
-            }
-        };
+        let end = tag_len?;
 
         let tag_content = rem[1..end].trim();
         self.pos += end + 1;
@@ -387,19 +382,14 @@ impl<'a> HtmlTokenizer<'a> {
             .unwrap_or("")
             .trim();
 
-        if self.skip_depth > 0 {
-            if is_close && tag_name.eq_ignore_ascii_case(self.skip_tag) {
-                self.skip_depth -= 1;
-            } else if !is_close && tag_name.eq_ignore_ascii_case(self.skip_tag) {
-                self.skip_depth += 1;
-            }
+        if !self.skip_tag.is_empty() {
+            self.skip_tag = "";
             return None;
         }
 
         if !is_close
             && (tag_name.eq_ignore_ascii_case("script") || tag_name.eq_ignore_ascii_case("style"))
         {
-            self.skip_depth = 1;
             self.skip_tag = if tag_name.eq_ignore_ascii_case("script") {
                 "script"
             } else {
@@ -450,20 +440,41 @@ impl<'a> Iterator for HtmlTokenizer<'a> {
         while self.pos < self.input.len() {
             let rem = self.remaining();
 
-            if self.consume_comment(rem) {
-                continue;
-            }
-
-            if rem.starts_with('<') {
-                if let Some(token) = self.consume_tag(rem) {
-                    return Some(token);
+            if !self.skip_tag.is_empty() {
+                let Some(next) = rem.find('<') else {
+                    self.pos = self.input.len();
+                    return None;
+                };
+                self.pos += next;
+                let rem = self.remaining();
+                let closes_raw_text = rem.strip_prefix("</").is_some_and(|end| {
+                    let name_len = self.skip_tag.len();
+                    end.get(..name_len)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(self.skip_tag))
+                        && end
+                            .as_bytes()
+                            .get(name_len)
+                            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+                });
+                let start = self.pos;
+                if closes_raw_text {
+                    self.consume_tag(rem);
+                }
+                if self.pos == start {
+                    self.pos += 1;
                 }
                 continue;
             }
 
-            if self.skip_depth > 0 {
-                let next_tag = rem.find('<').unwrap_or(rem.len());
-                self.pos += next_tag;
+            if self.consume_comment(rem) {
+                continue;
+            }
+
+            let start = self.pos;
+            if let Some(token) = self.consume_tag(rem) {
+                return Some(token);
+            }
+            if self.pos != start {
                 continue;
             }
 
@@ -744,9 +755,15 @@ mod tests {
     }
 
     #[test]
+    fn test_comparison_text_and_markup() {
+        let output = render("2 < 3 and 5 > 4, one < two <b>three</b>", false);
+        assert_eq!(output, "2 < 3 and 5 > 4, one < two three\n");
+    }
+
+    #[test]
     fn test_script_style_skip() {
         let output = render(
-            "<script>alert(1);</script><p>text</p><style>body{}</style>",
+            "<script>if (a < b) f()</SCRIPT><p>text</p><style>body{}</style>",
             false,
         );
         assert_eq!(output, "text\n\n");
