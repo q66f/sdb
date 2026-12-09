@@ -18,4 +18,5 @@ memchr = "2.8.0"
 memmap2 = "0.9.10"
 regex = "1.12.3"
 rustyline = "18.0.0"
+sha2 = { version = "0.11.3", default-features = false }
 spellbook = "0.4.2"

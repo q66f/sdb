@@ -2,8 +2,10 @@ use anyhow::{Result, anyhow, ensure};
 use memchr::memchr;
 use memmap2::Mmap;
 use regex::bytes::Regex;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::env;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -81,7 +83,7 @@ impl Index {
             return Ok(());
         }
 
-        let cache_oft = self.cache_dir_oft_path(path);
+        let cache_oft = self.cache_dir_oft_path(path)?;
         if let Ok(offsets) = self.try_load_oft(&cache_oft, path) {
             self.page_offsets = offsets;
             return Ok(());
@@ -316,14 +318,24 @@ impl Index {
             .map(u32::from_be_bytes)
     }
 
-    fn cache_dir_oft_path(&self, idx_path: &Path) -> PathBuf {
+    fn cache_dir_oft_path(&self, idx_path: &Path) -> Result<PathBuf> {
         let base = env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".cache")
             });
-        let name = idx_path.file_name().unwrap_or_default().to_string_lossy();
-        base.join("sdb").join(format!("{name}.oft"))
+        let key = if idx_path.is_absolute() {
+            idx_path.to_path_buf()
+        } else {
+            env::current_dir()?.join(idx_path)
+        };
+        let digest = Sha256::digest(key.as_os_str().as_encoded_bytes());
+        let mut name = String::from("path-");
+        for byte in digest {
+            write!(name, "{byte:02x}").unwrap();
+        }
+        name.push_str(".oft");
+        Ok(base.join("sdb").join(name))
     }
 }
 
