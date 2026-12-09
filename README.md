@@ -4,6 +4,7 @@ It's quite good to use now, thanks to spell check acting as a failsafe.
 
 Supports most of the same features as sdcv:
 
+- .idx.gz: Gzip-compressed word indexes, used when the plain .idx is absent
 - .syn: Synonym index file support
 - .oft: Cache for .idx and .syn offsets
 - DictZip: Compressed dictionary files

@@ -60,6 +60,7 @@ impl Dictionary {
         let mut bookname = String::new();
         let (mut wc, mut swc, mut is_64) = (0, 0, false);
         let mut sametype = String::new();
+        let mut index_size = None;
 
         let content = fs::read_to_string(path)?;
         for line in content.lines() {
@@ -68,6 +69,7 @@ impl Dictionary {
                     "bookname" => bookname = v.trim().to_string(),
                     "wordcount" => wc = v.trim().parse().unwrap_or(0),
                     "synwordcount" => swc = v.trim().parse().unwrap_or(0),
+                    "idxfilesize" => index_size = v.trim().parse().ok(),
                     "idxoffsetbits" => is_64 = v.trim() == "64",
                     "sametypesequence" => sametype = v.trim().to_string(),
                     _ => {}
@@ -90,9 +92,9 @@ impl Dictionary {
 
         if !cfg.list_only {
             d.idx
-                .load(&path.with_extension("idx"), wc, if is_64 { 12 } else { 8 })?;
+                .load_headwords(&path.with_extension("idx"), wc, is_64, index_size)?;
             if swc > 0 {
-                d.syn.load(&path.with_extension("syn"), swc, 4)?;
+                d.syn.load_synonyms(&path.with_extension("syn"), swc)?;
             }
         } else {
             d.idx.word_count = wc;

@@ -1,4 +1,5 @@
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use flate2::read::MultiGzDecoder;
 use memchr::memchr;
 use memmap2::Mmap;
 use regex::bytes::Regex;
@@ -7,7 +8,8 @@ use std::cmp::Ordering;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use super::{Dictionary, REGEX_MATCH_LIMIT, SearchResult};
@@ -56,23 +58,67 @@ impl PageOffsets {
     }
 }
 
+enum IndexData {
+    Mapped(Mmap),
+    Inflated(Vec<u8>),
+}
+
+impl Deref for IndexData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(data) => data,
+            Self::Inflated(data) => data,
+        }
+    }
+}
+
+struct BuiltPageOffsets {
+    offsets: Vec<u32>,
+    end_offset: u32,
+    record_count: u32,
+}
+
 #[derive(Default)]
 pub struct Index {
-    mapping: Option<Mmap>,
+    data: Option<IndexData>,
     page_offsets: PageOffsets,
     pub word_count: u32,
     trailer_size: u8,
 }
 
 impl Index {
-    pub(super) fn load(&mut self, path: &Path, count: u32, trailer_size: u8) -> Result<()> {
+    pub(super) fn load_headwords(
+        &mut self,
+        path: &Path,
+        count: u32,
+        wide_offsets: bool,
+        index_size: Option<u64>,
+    ) -> Result<()> {
         self.word_count = count;
-        self.trailer_size = trailer_size;
+        self.trailer_size = if wide_offsets { 12 } else { 8 };
         if count == 0 {
             return Ok(());
         }
 
-        self.mapping = Some(try_mmap_file(path)?);
+        match try_mmap_file(path) {
+            Ok(mapping) => self.load_mapped(path, mapping),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.load_gzip(&path.with_extension("idx.gz"), index_size)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(super) fn load_synonyms(&mut self, path: &Path, count: u32) -> Result<()> {
+        self.word_count = count;
+        self.trailer_size = 4;
+        self.load_mapped(path, try_mmap_file(path)?)
+    }
+
+    fn load_mapped(&mut self, path: &Path, mapping: Mmap) -> Result<()> {
+        self.data = Some(IndexData::Mapped(mapping));
 
         let mut oft_file_name = path.file_name().unwrap_or_default().to_os_string();
         oft_file_name.push(".oft");
@@ -89,7 +135,11 @@ impl Index {
             return Ok(());
         }
 
-        let (page_offsets, end_offset) = self.build_page_offsets();
+        let BuiltPageOffsets {
+            offsets: page_offsets,
+            end_offset,
+            ..
+        } = self.build_page_offsets();
         let saved = if self.write_oft(&oft, &page_offsets, end_offset).is_ok() {
             Some(&oft)
         } else if self
@@ -103,6 +153,39 @@ impl Index {
         self.page_offsets = saved
             .and_then(|path_saved| self.try_load_oft(path_saved, path).ok())
             .unwrap_or(PageOffsets::Owned(page_offsets));
+        Ok(())
+    }
+
+    fn load_gzip(&mut self, path: &Path, expected_size: Option<u64>) -> Result<()> {
+        let expected =
+            expected_size.context("Missing or invalid idxfilesize for compressed index")?;
+        let max_size = u64::from(u32::MAX).min(isize::MAX as u64 - 1);
+        ensure!(
+            expected <= max_size,
+            "Compressed StarDict index is too large"
+        );
+
+        let file = File::open(path)?;
+        let mut data = Vec::new();
+        // Read one byte past idxfilesize to detect extra output without inflating the rest.
+        let actual = MultiGzDecoder::new(file)
+            .take(expected + 1)
+            .read_to_end(&mut data)
+            .with_context(|| format!("Cannot decompress {}", path.display()))?
+            as u64;
+        ensure!(
+            actual == expected,
+            "Invalid decompressed index size for {}",
+            path.display()
+        );
+
+        self.data = Some(IndexData::Inflated(data));
+        let built = self.build_page_offsets();
+        ensure!(
+            built.record_count == self.word_count && u64::from(built.end_offset) == actual,
+            "Invalid compressed StarDict index records"
+        );
+        self.page_offsets = PageOffsets::Owned(built.offsets);
         Ok(())
     }
 
@@ -143,7 +226,7 @@ impl Index {
             ensure!(
                 offsets.first() == Some(&0)
                     && offsets.last().map(|&offset| offset as usize)
-                        == self.mapping.as_deref().map(<[u8]>::len)
+                        == self.data.as_deref().map(<[u8]>::len)
                     && offsets.windows(2).all(|pair| pair[0] < pair[1]),
                 "Invalid oft page offsets"
             );
@@ -152,9 +235,10 @@ impl Index {
         Err(anyhow!("Invalid oft header"))
     }
 
-    fn build_page_offsets(&self) -> (Vec<u32>, u32) {
+    fn build_page_offsets(&self) -> BuiltPageOffsets {
         let mut pages = Vec::new();
         let mut offset = 0;
+        let mut count = 0;
         for (n, entry) in self
             .entries_at(0)
             .take(self.word_count as usize)
@@ -164,8 +248,13 @@ impl Index {
                 pages.push(offset as u32);
             }
             offset = entry.ptr + usize::from(self.trailer_size);
+            count += 1;
         }
-        (pages, offset as u32)
+        BuiltPageOffsets {
+            offsets: pages,
+            end_offset: offset as u32,
+            record_count: count,
+        }
     }
 
     fn write_oft(&self, oft_path: &Path, page_offsets: &[u32], end_offset: u32) -> Result<()> {
@@ -215,7 +304,7 @@ impl Index {
         // Start before the first equal page header because matches can span pages.
         let page = self.page_offsets.as_slice().partition_point(|&off| {
             let w = self
-                .mapping
+                .data
                 .as_deref()
                 .and_then(|m| m.get(off as usize..))
                 .unwrap_or(&[]);
@@ -237,7 +326,7 @@ impl Index {
     }
 
     fn entries_at(&self, mut offset: usize) -> impl Iterator<Item = IndexEntry<'_>> {
-        let map = self.mapping.as_deref().unwrap_or(&[]);
+        let map = self.data.as_deref().unwrap_or(&[]);
         let trailer_size = usize::from(self.trailer_size);
         std::iter::from_fn(move || {
             let slice = map.get(offset..)?;
@@ -265,7 +354,7 @@ impl Index {
     }
 
     fn read_data_ptr(&self, ptr: usize) -> (u64, u32) {
-        let map = self.mapping.as_deref().unwrap_or(&[]);
+        let map = self.data.as_deref().unwrap_or(&[]);
 
         if self.trailer_size == 12 {
             let offset = map
@@ -311,7 +400,7 @@ impl Index {
     }
 
     fn synonym_target(&self, ptr: usize) -> Option<u32> {
-        self.mapping
+        self.data
             .as_deref()
             .and_then(|m| m.get(ptr..ptr + 4))
             .and_then(|b| b.try_into().ok())
@@ -384,12 +473,12 @@ mod tests {
         let mut mapping = memmap2::MmapMut::map_anon(data.len()).unwrap();
         mapping.copy_from_slice(data);
         let mut index = Index {
-            mapping: Some(mapping.make_read_only().unwrap()),
+            data: Some(IndexData::Mapped(mapping.make_read_only().unwrap())),
             word_count,
             trailer_size,
             ..Index::default()
         };
-        index.page_offsets = PageOffsets::Owned(index.build_page_offsets().0);
+        index.page_offsets = PageOffsets::Owned(index.build_page_offsets().offsets);
         index
     }
 
