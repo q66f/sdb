@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use memchr::memchr;
 use memmap2::Mmap;
 use regex::bytes::Regex;
@@ -13,9 +13,9 @@ use crate::config::ConfigData;
 use crate::utils::{compare, try_mmap_file};
 
 const ENTR_PER_PAGE: u32 = 32;
-const OFT_HEADER_STR: &[u8; 30] = b"StarDict's Cache, Version: 0.2";
+const OFT_HEADER_STR: &[u8; 30] = b"StarDict's Cache, Version: 0.3";
 const OFT_MAGIC: u32 = 0x51a4d1c1;
-const OFT_HEADER_SIZE: usize = 34;
+const OFT_HEADER_SIZE: usize = 36;
 
 #[derive(Clone, Copy)]
 struct IndexEntry<'a> {
@@ -23,10 +23,41 @@ struct IndexEntry<'a> {
     ptr: usize,
 }
 
+enum PageOffsets {
+    Mapped(Mmap),
+    Owned(Vec<u32>),
+}
+
+impl Default for PageOffsets {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl PageOffsets {
+    fn mapped_offsets(cache: &Mmap) -> &[u32] {
+        // OFT v0.3 places native-endian u32 values at an aligned offset.
+        // SAFETY: the mapping starts on a page boundary, and all u32 bit patterns are valid.
+        let (prefix, offsets, suffix) = unsafe { cache[OFT_HEADER_SIZE..].align_to::<u32>() };
+        debug_assert!(prefix.is_empty() && suffix.is_empty());
+        offsets
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Mapped(cache) => {
+                let offsets = Self::mapped_offsets(cache);
+                &offsets[..offsets.len() - 1]
+            }
+            Self::Owned(offsets) => offsets,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Index {
     mapping: Option<Mmap>,
-    page_offsets: Vec<u32>,
+    page_offsets: PageOffsets,
     pub word_count: u32,
     trailer_size: u8,
 }
@@ -57,18 +88,33 @@ impl Index {
         }
 
         let (page_offsets, end_offset) = self.build_page_offsets();
-        if self.write_oft(&oft, &page_offsets, end_offset).is_err() {
-            let _ = self.write_oft(&cache_oft, &page_offsets, end_offset);
-        }
-        self.page_offsets = page_offsets;
+        let saved = if self.write_oft(&oft, &page_offsets, end_offset).is_ok() {
+            Some(&oft)
+        } else if self
+            .write_oft(&cache_oft, &page_offsets, end_offset)
+            .is_ok()
+        {
+            Some(&cache_oft)
+        } else {
+            None
+        };
+        self.page_offsets = saved
+            .and_then(|path_saved| self.try_load_oft(path_saved, path).ok())
+            .unwrap_or(PageOffsets::Owned(page_offsets));
         Ok(())
     }
 
-    fn try_load_oft(&self, oft_path: &Path, idx_path: &Path) -> Result<Vec<u32>> {
-        if self.word_count == 0 {
-            return Ok(Vec::new());
+    fn entries_per_page(&self) -> u32 {
+        // sdcv v0.3 stores one offset per synonym and one per headword page.
+        if self.trailer_size == 4 {
+            1
+        } else {
+            ENTR_PER_PAGE
         }
-        let n = (2 + (self.word_count - 1) / ENTR_PER_PAGE) as usize;
+    }
+
+    fn try_load_oft(&self, oft_path: &Path, idx_path: &Path) -> Result<PageOffsets> {
+        let n = self.word_count.div_ceil(self.entries_per_page()) as usize + 1;
         let expected_size = (OFT_HEADER_SIZE + (n * 4)) as u64;
 
         let om = oft_path.metadata()?;
@@ -86,19 +132,20 @@ impl Index {
         let o = try_mmap_file(oft_path)?;
         if o.len() == expected_size as usize
             && o.starts_with(OFT_HEADER_STR)
-            && o.get(30..34)
+            && o.get(32..OFT_HEADER_SIZE)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_ne_bytes)
                 == Some(OFT_MAGIC)
         {
-            let raw_offsets = &o[OFT_HEADER_SIZE..OFT_HEADER_SIZE + (n - 1) * 4];
-            let offsets = raw_offsets
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| u32::from_ne_bytes(*chunk))
-                .collect();
-            return Ok(offsets);
+            let offsets = PageOffsets::mapped_offsets(&o);
+            ensure!(
+                offsets.first() == Some(&0)
+                    && offsets.last().map(|&offset| offset as usize)
+                        == self.mapping.as_deref().map(<[u8]>::len)
+                    && offsets.windows(2).all(|pair| pair[0] < pair[1]),
+                "Invalid oft page offsets"
+            );
+            return Ok(PageOffsets::Mapped(o));
         }
         Err(anyhow!("Invalid oft header"))
     }
@@ -111,7 +158,7 @@ impl Index {
             .take(self.word_count as usize)
             .enumerate()
         {
-            if n % ENTR_PER_PAGE as usize == 0 {
+            if n % self.entries_per_page() as usize == 0 {
                 pages.push(offset as u32);
             }
             offset = entry.ptr + usize::from(self.trailer_size);
@@ -128,6 +175,7 @@ impl Index {
         let result = (|| {
             let mut f = BufWriter::with_capacity(64 * 1024, file);
             f.write_all(OFT_HEADER_STR)?;
+            f.write_all(&[0; 2])?;
             f.write_all(&OFT_MAGIC.to_ne_bytes())?;
             for &offset in page_offsets {
                 f.write_all(&offset.to_ne_bytes())?;
@@ -163,7 +211,7 @@ impl Index {
             let tb = target.as_bytes();
             // StarDict sorts case-insensitively, even when a lookup requires exact case.
             // Start before the first equal page header because matches can span pages.
-            let page = self.page_offsets.partition_point(|&off| {
+            let page = self.page_offsets.as_slice().partition_point(|&off| {
                 let w = self
                     .mapping
                     .as_deref()
@@ -172,7 +220,7 @@ impl Index {
                 compare(tb, &w[..memchr(b'\0', w).unwrap_or(0)], false) == Ordering::Greater
             });
 
-            let Some(&offset) = self.page_offsets.get(page.saturating_sub(1)) else {
+            let Some(&offset) = self.page_offsets.as_slice().get(page.saturating_sub(1)) else {
                 return;
             };
 
@@ -205,9 +253,13 @@ impl Index {
         if n >= self.word_count {
             return None;
         }
-        let offset = *self.page_offsets.get((n / ENTR_PER_PAGE) as usize)?;
+        let entries_per_page = self.entries_per_page();
+        let offset = *self
+            .page_offsets
+            .as_slice()
+            .get((n / entries_per_page) as usize)?;
         self.entries_at(offset as usize)
-            .nth((n % ENTR_PER_PAGE) as usize)
+            .nth((n % entries_per_page) as usize)
     }
 
     fn read_data_ptr(&self, ptr: usize) -> (u64, u32) {
@@ -317,7 +369,7 @@ mod tests {
             trailer_size,
             ..Index::default()
         };
-        index.page_offsets = index.build_page_offsets().0;
+        index.page_offsets = PageOffsets::Owned(index.build_page_offsets().0);
         index
     }
 
