@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use flate2::{Decompress, FlushDecompress};
+use flate2::{Crc, Decompress, FlushDecompress};
 use memchr::memchr;
 use memmap2::Mmap;
 use std::path::Path;
@@ -75,8 +75,26 @@ impl Dictzip {
         })
     }
 
+    pub(crate) fn matches_raw(&self, raw: &[u8]) -> bool {
+        if raw.len() != self.uncompressed_size as usize {
+            return false;
+        }
+
+        let trailer = self.file_map.last_chunk::<8>().unwrap();
+        let expected_crc = u32::from_le_bytes(*trailer.first_chunk::<4>().unwrap());
+        let mut crc = Crc::new();
+        crc.update(raw);
+        crc.sum() == expected_crc
+    }
+
+    pub(crate) fn contains_definition(&self, offset: u64, size: u32) -> bool {
+        offset
+            .checked_add(u64::from(size))
+            .is_some_and(|end| end <= u64::from(self.uncompressed_size))
+    }
+
     pub(crate) fn read_definition(&mut self, offset: u64, size: u32) -> Option<Vec<u8>> {
-        if offset.checked_add(u64::from(size))? > u64::from(self.uncompressed_size) {
+        if !self.contains_definition(offset, size) {
             return None;
         }
 

@@ -2,9 +2,9 @@ use anyhow::Result;
 use memchr::memchr;
 use memmap2::Mmap;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::ConfigData;
@@ -31,7 +31,11 @@ pub enum DictData {
     #[default]
     None,
     Raw(Mmap),
-    Dz(Box<Dictzip>),
+    Dz {
+        compressed: Box<Dictzip>,
+        raw_path: PathBuf,
+        raw: OnceCell<Option<Mmap>>,
+    },
 }
 
 #[derive(Default)]
@@ -100,12 +104,22 @@ impl Dictionary {
     fn ensure_data(&self) {
         let mut src = self.source.borrow_mut();
         if let DictSource::Path(ref base) = *src {
-            let data = if let Ok(dz) = Dictzip::new(&append_suffix(base, ".dict.dz")) {
-                DictData::Dz(Box::new(dz))
-            } else if let Ok(raw) = try_mmap_file(&append_suffix(base, ".dict")) {
-                DictData::Raw(raw)
-            } else {
-                DictData::None
+            let compressed_path = append_suffix(base, ".dict.dz");
+            let raw_path = append_suffix(base, ".dict");
+            let data = match Dictzip::new(&compressed_path) {
+                Ok(compressed) => DictData::Dz {
+                    compressed: Box::new(compressed),
+                    raw_path,
+                    raw: OnceCell::new(),
+                },
+                Err(err)
+                    if err
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|err| err.kind() == ErrorKind::NotFound) =>
+                {
+                    try_mmap_file(&raw_path).map_or(DictData::None, DictData::Raw)
+                }
+                Err(_) => DictData::None,
             };
             *src = DictSource::Ready(data);
         }
@@ -129,13 +143,27 @@ impl Dictionary {
         };
 
         let content = match data {
-            DictData::Dz(dz) => dz.read_definition(res.offset, res.size).map(Cow::Owned),
-            DictData::Raw(raw) => usize::try_from(res.offset)
-                .ok()
-                .and_then(|start| raw.get(start..))
-                .and_then(|tail| tail.get(..res.size as usize))
-                .map(Cow::Borrowed),
-            DictData::None => None,
+            DictData::Dz {
+                compressed,
+                raw_path,
+                raw,
+            } if compressed.contains_definition(res.offset, res.size) => compressed
+                .read_definition(res.offset, res.size)
+                .map(Cow::Owned)
+                .or_else(|| {
+                    raw_definition(
+                        raw.get_or_init(|| {
+                            try_mmap_file(raw_path)
+                                .ok()
+                                .filter(|candidate| compressed.matches_raw(candidate))
+                        })
+                        .as_deref()?,
+                        res,
+                    )
+                    .map(Cow::Borrowed)
+                }),
+            DictData::Raw(raw) => raw_definition(raw, res).map(Cow::Borrowed),
+            DictData::None | DictData::Dz { .. } => None,
         };
         let Some(content) = content else {
             return Ok(false);
@@ -191,6 +219,11 @@ impl Dictionary {
         writer.flush()?;
         Ok(true)
     }
+}
+
+fn raw_definition<'a>(raw: &'a [u8], res: &SearchResult) -> Option<&'a [u8]> {
+    let start = usize::try_from(res.offset).ok()?;
+    raw.get(start..)?.get(..res.size as usize)
 }
 
 fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
